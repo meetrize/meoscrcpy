@@ -95,6 +95,9 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 #define SC_TB_INFO_H 340
 #define SC_TB_SETTINGS_W 360
 #define SC_TB_SETTINGS_H 420
+#define SC_TB_TOAST_W 460
+#define SC_TB_TOAST_H 68
+#define SC_TB_TOAST_TTL_MS 2000
 #define SC_APP_ICON_SIZE 256
 #define SC_CARET_BLINK_MS 530
 
@@ -320,6 +323,16 @@ static char *resolve_icon_path(const char *relative);
 static void close_opacity_popup(struct sc_toolbar *tb);
 static void close_info_popup(struct sc_toolbar *tb);
 static void close_settings_popup(struct sc_toolbar *tb);
+static void close_toast(struct sc_toolbar *tb);
+static void open_screenshot_toast(struct sc_toolbar *tb, const char *path);
+static void render_toast(struct sc_toolbar *tb);
+static SDL_FRect toast_open_button_rect(void);
+static SDL_FRect toast_close_button_rect(void);
+static void popup_initial_position(struct sc_toolbar *tb, int popup_w,
+                                   int popup_h, int *out_x, int *out_y);
+static void render_text_line(struct sc_toolbar *tb, SDL_Renderer *renderer,
+                             const char *text, float x, float y,
+                             SDL_Color color);
 static SDL_FRect settings_title_field_rect(void);
 static void render_settings_popup(struct sc_toolbar *tb);
 static void start_title_editing(struct sc_toolbar *tb);
@@ -691,9 +704,11 @@ action_screenshot(struct sc_toolbar *tb) {
     if (total == 0) {
         LOGE("Screenshot produced empty file");
         remove(path);
-    } else {
-        LOGI("Screenshot saved: %s (%zu bytes)", path, total);
+        free(path);
+        return;
     }
+    LOGI("Screenshot saved: %s (%zu bytes)", path, total);
+    open_screenshot_toast(tb, path);
     free(path);
 }
 
@@ -1114,6 +1129,203 @@ close_settings_popup(struct sc_toolbar *tb) {
         tb->settings_window = NULL;
     }
     tb->show_settings_panel = false;
+}
+
+static void
+close_toast(struct sc_toolbar *tb) {
+    if (tb->toast_renderer) {
+        SDL_DestroyRenderer(tb->toast_renderer);
+        tb->toast_renderer = NULL;
+    }
+    if (tb->toast_window) {
+        SDL_DestroyWindow(tb->toast_window);
+        tb->toast_window = NULL;
+    }
+    tb->show_toast = false;
+    tb->toast_pinned = false;
+    tb->toast_hide_at_ms = 0;
+    tb->toast_path[0] = '\0';
+}
+
+static SDL_FRect
+toast_close_button_rect(void) {
+    return (SDL_FRect){
+        (float) SC_TB_TOAST_W - 30.0f,
+        6.0f,
+        22.0f,
+        22.0f,
+    };
+}
+
+static SDL_FRect
+toast_open_button_rect(void) {
+    return (SDL_FRect){
+        (float) SC_TB_TOAST_W - 78.0f,
+        30.0f,
+        64.0f,
+        30.0f,
+    };
+}
+
+static void
+reveal_file_in_folder(const char *path) {
+    if (!path || !path[0]) {
+        return;
+    }
+#ifdef __APPLE__
+    const char *const argv[] = {"/usr/bin/open", "-R", path, NULL};
+#elif defined(_WIN32)
+    char select[SC_TOAST_PATH_MAX + 16];
+    snprintf(select, sizeof(select), "/select,%s", path);
+    const char *const argv[] = {"explorer", select, NULL};
+#else
+    // Open the containing directory
+    char dir[SC_TOAST_PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) {
+        *slash = '\0';
+    }
+    const char *const argv[] = {"xdg-open", dir, NULL};
+#endif
+    sc_pid pid = SC_PROCESS_NONE;
+    if (sc_process_execute(argv, &pid,
+                           SC_PROCESS_NO_STDOUT | SC_PROCESS_NO_STDERR)
+            == SC_PROCESS_SUCCESS) {
+        sc_process_close(pid);
+    } else {
+        LOGW("Could not open folder for: %s", path);
+    }
+}
+
+static void
+open_screenshot_toast(struct sc_toolbar *tb, const char *path) {
+    if (!path || !path[0]) {
+        return;
+    }
+    close_toast(tb);
+
+    snprintf(tb->toast_path, sizeof(tb->toast_path), "%s", path);
+    tb->show_toast = true;
+    tb->toast_pinned = false;
+    tb->toast_hide_at_ms =
+        (uint32_t) SC_TICK_TO_MS(sc_tick_now()) + SC_TB_TOAST_TTL_MS;
+
+    // Always outside the main window: to the right of the toolbar, top-aligned
+    int x = 100;
+    int y = 80;
+    if (tb->screen && tb->screen->window) {
+        int mx, my, mw, mh;
+        SDL_GetWindowPosition(tb->screen->window, &mx, &my);
+        SDL_GetWindowSize(tb->screen->window, &mw, &mh);
+        (void) mh;
+#ifdef __APPLE__
+        int fx, fy, fw, fh;
+        if (sc_macos_get_window_frame(tb->screen->window, &fx, &fy, &fw, &fh)) {
+            x = fx + fw + SC_TOOLBAR_WIDTH + 12;
+            y = fy;
+        } else {
+            x = mx + mw + SC_TOOLBAR_WIDTH + 12;
+            y = my;
+        }
+#else
+        x = mx + mw + SC_TOOLBAR_WIDTH + 12;
+        y = my;
+#endif
+        if (y < 40) {
+            y = 40;
+        }
+    } else {
+        popup_initial_position(tb, SC_TB_TOAST_W, SC_TB_TOAST_H, &x, &y);
+    }
+
+    uint32_t flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY
+                   | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_ALWAYS_ON_TOP;
+    tb->toast_window =
+        sc_sdl_create_window("截图已保存", x, y, SC_TB_TOAST_W, SC_TB_TOAST_H,
+                             flags);
+    if (!tb->toast_window) {
+        LOGW("Could not create toast: %s", SDL_GetError());
+        tb->show_toast = false;
+        return;
+    }
+    tb->toast_renderer = SDL_CreateRenderer(tb->toast_window, NULL);
+    if (!tb->toast_renderer) {
+        LOGW("Could not create toast renderer: %s", SDL_GetError());
+        close_toast(tb);
+        return;
+    }
+    render_toast(tb);
+}
+
+static void
+render_toast(struct sc_toolbar *tb) {
+    if (!tb->toast_window || !tb->toast_renderer) {
+        return;
+    }
+    SDL_Renderer *r = tb->toast_renderer;
+    float scale = SDL_GetWindowPixelDensity(tb->toast_window);
+    if (scale == 0) {
+        scale = 1.0f;
+    }
+    SDL_SetRenderScale(r, scale, scale);
+
+    SDL_SetRenderDrawColor(r, 40, 44, 52, 255);
+    SDL_RenderClear(r);
+    SDL_SetRenderDrawColor(r, 70, 78, 92, 255);
+    SDL_FRect border = {0, 0, SC_TB_TOAST_W, SC_TB_TOAST_H};
+    SDL_RenderRect(r, &border);
+
+    SDL_Color title = {245, 247, 250, 255};
+    SDL_Color path_c = {180, 188, 200, 255};
+    SDL_Color btn_fg = {255, 255, 255, 255};
+    SDL_Color close_fg = {210, 216, 224, 255};
+
+    render_text_line(tb, r, "截图已保存", 14, 8, title);
+
+    // Close (×) button
+    SDL_FRect close_btn = toast_close_button_rect();
+    SDL_SetRenderDrawColor(r, 60, 66, 76, 255);
+    SDL_RenderFillRect(r, &close_btn);
+    render_text_line(tb, r, "×", close_btn.x + 5, close_btn.y + 1, close_fg);
+
+    // Ellipsize path if needed
+    char shown[SC_TOAST_PATH_MAX];
+    snprintf(shown, sizeof(shown), "%s", tb->toast_path);
+    if (tb->font) {
+        int tw = 0, th = 0;
+        int max_w = SC_TB_TOAST_W - 100;
+        TTF_GetStringSize((TTF_Font *) tb->font, shown, 0, &tw, &th);
+        (void) th;
+        if (tw > max_w && strlen(shown) > 24) {
+            // keep start…end
+            char head[40], tail[40];
+            snprintf(head, sizeof(head), "%.18s", shown);
+            const char *base = strrchr(shown, '/');
+#ifdef _WIN32
+            const char *base2 = strrchr(shown, '\\');
+            if (!base || (base2 && base2 > base)) {
+                base = base2;
+            }
+#endif
+            if (base && base[1]) {
+                snprintf(tail, sizeof(tail), "%s", base + 1);
+            } else {
+                size_t n = strlen(shown);
+                snprintf(tail, sizeof(tail), "%s",
+                         shown + (n > 18 ? n - 18 : 0));
+            }
+            snprintf(shown, sizeof(shown), "%s…/%s", head, tail);
+        }
+    }
+    render_text_line(tb, r, shown, 14, 36, path_c);
+
+    SDL_FRect btn = toast_open_button_rect();
+    SDL_SetRenderDrawColor(r, 66, 133, 244, 255);
+    SDL_RenderFillRect(r, &btn);
+    render_text_line(tb, r, "打开", btn.x + 16, btn.y + 5, btn_fg);
+
+    SDL_RenderPresent(r);
 }
 
 // Place popups to the right of the toolbar (outside the phone window).
@@ -1563,6 +1775,7 @@ activate_button(struct sc_toolbar *tb, int index) {
                 close_opacity_popup(tb);
                 close_info_popup(tb);
                 close_settings_popup(tb);
+                close_toast(tb);
             }
             LOGI("Toolbar %s", tb->collapsed ? "collapsed" : "expanded");
             break;
@@ -1766,6 +1979,7 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
     close_settings_popup(tb);
+    close_toast(tb);
 
     toolbar_capsule_cache_clear();
 
@@ -1948,7 +2162,10 @@ sc_toolbar_render(struct sc_toolbar *tb) {
             }
         }
 
-        if (!tb->collapsed && (i == SC_TB_COLLAPSE || i == SC_TB_POWER)) {
+        // Separators: after collapse, after power, and between home-group & pin
+        if (!tb->collapsed
+                && (i == SC_TB_COLLAPSE || i == SC_TB_POWER
+                    || i == SC_TB_MENU)) {
             float y = btn.y + btn.h + 3;
             SDL_SetRenderDrawColor(tb->renderer, 220, 224, 230, 255);
             SDL_RenderLine(tb->renderer, 10, y, SC_TOOLBAR_WIDTH - 10, y);
@@ -1960,11 +2177,20 @@ sc_toolbar_render(struct sc_toolbar *tb) {
     render_opacity_popup(tb);
     render_info_popup(tb);
     render_settings_popup(tb);
+    render_toast(tb);
 }
 
 void
 sc_toolbar_tick(struct sc_toolbar *tb) {
-    (void) tb;
+    if (!tb || !tb->enabled) {
+        return;
+    }
+    if (tb->show_toast && !tb->toast_pinned && tb->toast_hide_at_ms) {
+        uint32_t now = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
+        if (now >= tb->toast_hide_at_ms) {
+            close_toast(tb);
+        }
+    }
 }
 
 bool
@@ -1980,6 +2206,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         tb->info_window ? SDL_GetWindowID(tb->info_window) : 0;
     SDL_WindowID settings_id =
         tb->settings_window ? SDL_GetWindowID(tb->settings_window) : 0;
+    SDL_WindowID toast_id =
+        tb->toast_window ? SDL_GetWindowID(tb->toast_window) : 0;
 
     // Keep docked / stacking in sync with the main window
     if (tb->screen && tb->screen->window) {
@@ -2018,6 +2246,10 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         if (wid == settings_id) {
             close_settings_popup(tb);
             sc_toolbar_render(tb);
+            return true;
+        }
+        if (wid == toast_id) {
+            close_toast(tb);
             return true;
         }
     }
@@ -2092,7 +2324,7 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             }
             if (wid != tb_id) {
                 return wid == opacity_id || wid == info_id
-                    || wid == settings_id;
+                    || wid == settings_id || wid == toast_id;
             }
             int prev = tb->hover_index;
             tb->hover_index =
@@ -2107,6 +2339,36 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 return false;
             }
             SDL_WindowID wid = event->button.windowID;
+
+            // Click outside the screenshot toast dismisses it
+            if (tb->show_toast && toast_id && wid != toast_id) {
+                close_toast(tb);
+            }
+
+            if (wid == toast_id) {
+                SDL_FRect open_btn = toast_open_button_rect();
+                SDL_FRect close_btn = toast_close_button_rect();
+                float x = event->button.x;
+                float y = event->button.y;
+                if (x >= close_btn.x && x < close_btn.x + close_btn.w
+                        && y >= close_btn.y && y < close_btn.y + close_btn.h) {
+                    close_toast(tb);
+                    return true;
+                }
+                if (x >= open_btn.x && x < open_btn.x + open_btn.w
+                        && y >= open_btn.y && y < open_btn.y + open_btn.h) {
+                    reveal_file_in_folder(tb->toast_path);
+                    tb->toast_pinned = true;
+                    tb->toast_hide_at_ms = 0;
+                } else {
+                    // Clicking the toast body pins it (keeps showing)
+                    tb->toast_pinned = true;
+                    tb->toast_hide_at_ms = 0;
+                }
+                render_toast(tb);
+                return true;
+            }
+
             if (wid == opacity_id) {
                 int ww, wh;
                 SDL_GetWindowSize(tb->opacity_window, &ww, &wh);
@@ -2180,7 +2442,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 tb->opacity_dragging = false;
                 return wid == opacity_id || wid == tb_id;
             }
-            if (wid == opacity_id || wid == info_id || wid == settings_id) {
+            if (wid == opacity_id || wid == info_id || wid == settings_id
+                    || wid == toast_id) {
                 return true;
             }
             if (wid != tb_id) {

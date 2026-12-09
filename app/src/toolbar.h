@@ -14,6 +14,7 @@
 #define SC_TOOLBAR_BTN_COUNT 17
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
+#define SC_TOAST_PATH_MAX 512
 
 struct sc_screen;
 
@@ -49,6 +50,12 @@ struct sc_toolbar {
     bool opacity_dragging;
     bool title_editing;
 
+    // Screenshot toast: auto-hides in 2s unless pinned by clicking the toast
+    bool show_toast;
+    bool toast_pinned;
+    uint32_t toast_hide_at_ms;
+    char toast_path[SC_TOAST_PATH_MAX];
+
     float opacity; // 0.2 .. 1.0
     int hover_index; // -1 if none
     int pressed_index; // -1 if none
@@ -78,6 +85,8 @@ struct sc_toolbar {
     SDL_Renderer *info_renderer;
     SDL_Window *settings_window;
     SDL_Renderer *settings_renderer;
+    SDL_Window *toast_window;
+    SDL_Renderer *toast_renderer;
 };
 
 struct sc_toolbar_params {
