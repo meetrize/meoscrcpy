@@ -40,6 +40,7 @@ struct sc_toolbar {
     bool enabled;
     bool always_on_top;
     bool privacy_mode;
+    bool notification_open; // notification shade expanded
     bool recording;
     bool collapsed; // only the fold button remains visible
     bool show_opacity_slider;
@@ -67,6 +68,7 @@ struct sc_toolbar {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Texture *icons[SC_TOOLBAR_BTN_COUNT];
+    SDL_Texture *icon_privacy_off; // eye-with-slash when privacy mode is on
     SDL_Texture *phone_icon_tex[SC_PHONE_ICON_COUNT];
 
     // Optional popups (owned)

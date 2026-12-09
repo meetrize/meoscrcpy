@@ -791,7 +791,14 @@ action_rotate(struct sc_toolbar *tb) {
 static void
 action_notification(struct sc_toolbar *tb) {
     struct sc_control_msg msg;
-    msg.type = SC_CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL;
+    tb->notification_open = !tb->notification_open;
+    if (tb->notification_open) {
+        msg.type = SC_CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL;
+        LOGI("Notification panel opened");
+    } else {
+        msg.type = SC_CONTROL_MSG_TYPE_COLLAPSE_PANELS;
+        LOGI("Notification panel closed");
+    }
     push_control(tb, &msg);
 }
 
@@ -1721,6 +1728,8 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
     for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
         tb->icons[i] = load_icon_texture(tb->renderer, ICON_FILES[i]);
     }
+    tb->icon_privacy_off =
+        load_icon_texture(tb->renderer, "toolbar/privacy_off.png");
 
     // Optional e2e: SCRCPY_TEST_PHONE_ICON=<0..6> applies that icon at startup
     // so MeoLaunch taskbar / Dock updates can be verified without UI clicks.
@@ -1765,6 +1774,10 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
             SDL_DestroyTexture(tb->icons[i]);
             tb->icons[i] = NULL;
         }
+    }
+    if (tb->icon_privacy_off) {
+        SDL_DestroyTexture(tb->icon_privacy_off);
+        tb->icon_privacy_off = NULL;
     }
     for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
         if (tb->phone_icon_tex[i]) {
@@ -1882,6 +1895,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
 
         bool active = (i == SC_TB_RECORD && tb->recording)
                    || (i == SC_TB_PRIVACY && tb->privacy_mode)
+                   || (i == SC_TB_NOTIFICATION && tb->notification_open)
                    || (i == SC_TB_PIN && tb->always_on_top)
                    || (i == SC_TB_OPACITY && tb->show_opacity_slider)
                    || (i == SC_TB_INFO && tb->show_info_panel)
@@ -1904,7 +1918,12 @@ sc_toolbar_render(struct sc_toolbar *tb) {
             draw_chip_aa(tb->renderer, chip, style, scale);
         }
 
-        if (tb->icons[i]) {
+        SDL_Texture *icon_tex = tb->icons[i];
+        if (i == SC_TB_PRIVACY && tb->privacy_mode && tb->icon_privacy_off) {
+            // Privacy on (screen dark): eye with slash
+            icon_tex = tb->icon_privacy_off;
+        }
+        if (icon_tex) {
             float icon = SC_TB_ICON_SIZE;
             if (icon > btn.w) {
                 icon = btn.w;
@@ -1916,16 +1935,16 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                 icon,
             };
             if (active && i == SC_TB_RECORD) {
-                SDL_SetTextureColorMod(tb->icons[i], 220, 40, 40);
+                SDL_SetTextureColorMod(icon_tex, 220, 40, 40);
             } else {
-                SDL_SetTextureColorMod(tb->icons[i], 70, 74, 82);
+                SDL_SetTextureColorMod(icon_tex, 70, 74, 82);
             }
             // Collapse icon faces left when expanded; flip when collapsed
             if (i == SC_TB_COLLAPSE && tb->collapsed) {
-                SDL_RenderTextureRotated(tb->renderer, tb->icons[i], NULL,
+                SDL_RenderTextureRotated(tb->renderer, icon_tex, NULL,
                                          &dst, 180.0, NULL, SDL_FLIP_NONE);
             } else {
-                SDL_RenderTexture(tb->renderer, tb->icons[i], NULL, &dst);
+                SDL_RenderTexture(tb->renderer, icon_tex, NULL, &dst);
             }
         }
 
