@@ -56,6 +56,12 @@ struct sc_toolbar {
     uint32_t toast_hide_at_ms;
     char toast_path[SC_TOAST_PATH_MAX];
 
+    // e2e: SCRCPY_TEST_SCREENSHOT=1 takes one shot after startup
+    uint32_t test_screenshot_at_ms;
+    bool pending_screenshot;
+    bool pending_toast;
+    bool inside_render; // true while called from sc_screen_render
+
     float opacity; // 0.2 .. 1.0
     int hover_index; // -1 if none
     int pressed_index; // -1 if none
@@ -118,6 +124,10 @@ sc_toolbar_render(struct sc_toolbar *tb);
 // Periodic toolbar update (kept for future use)
 void
 sc_toolbar_tick(struct sc_toolbar *tb);
+
+// Run deferred work (e.g. screenshot) after the render cycle finishes
+void
+sc_toolbar_flush_pending(struct sc_toolbar *tb);
 
 // Return true if the event was consumed by the toolbar / its popups
 bool

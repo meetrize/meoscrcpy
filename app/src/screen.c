@@ -341,8 +341,13 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
 
 end:
     sc_sdl_render_present(renderer);
+    screen->toolbar.inside_render = true;
     sc_toolbar_tick(&screen->toolbar);
     sc_toolbar_render(&screen->toolbar);
+    screen->toolbar.inside_render = false;
+    // Screenshot / toast must not run mid-frame (nested present breaks Metal
+    // and can drop the scrcpy/adb video session).
+    sc_toolbar_flush_pending(&screen->toolbar);
 }
 
 static void

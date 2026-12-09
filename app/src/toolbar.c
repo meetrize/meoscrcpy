@@ -8,6 +8,10 @@
 #include <time.h>
 
 #include <SDL3_ttf/SDL_ttf.h>
+#include <libavutil/frame.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/pixfmt.h>
+#include <libswscale/swscale.h>
 
 #include "android/input.h"
 #include "android/keycodes.h"
@@ -644,10 +648,58 @@ make_timestamped_path_fallback_home(const char *prefix, const char *ext) {
     return path;
 }
 
+// Convert the latest decoded video frame to an RGB surface.
+// Never use SDL_RenderReadPixels / adb screencap — both can tear down the
+// Metal/video session or the ADB tunnel on macOS.
+static SDL_Surface *
+surface_from_video_frame(const AVFrame *frame) {
+    if (!frame || !frame->data[0] || frame->width <= 0 || frame->height <= 0) {
+        return NULL;
+    }
+
+    enum AVPixelFormat src_fmt = (enum AVPixelFormat) frame->format;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(src_fmt);
+    if (!desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+        LOGW("Screenshot: frame is hardware-backed, cannot convert");
+        return NULL;
+    }
+    if (src_fmt == AV_PIX_FMT_YUVJ420P) {
+        src_fmt = AV_PIX_FMT_YUV420P;
+    } else if (src_fmt == AV_PIX_FMT_YUVJ422P) {
+        src_fmt = AV_PIX_FMT_YUV422P;
+    } else if (src_fmt == AV_PIX_FMT_YUVJ444P) {
+        src_fmt = AV_PIX_FMT_YUV444P;
+    }
+
+    SDL_Surface *surf =
+        SDL_CreateSurface(frame->width, frame->height, SDL_PIXELFORMAT_RGB24);
+    if (!surf) {
+        LOGE("Screenshot: CreateSurface failed: %s", SDL_GetError());
+        return NULL;
+    }
+
+    struct SwsContext *sws =
+        sws_getContext(frame->width, frame->height, src_fmt, frame->width,
+                       frame->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL,
+                       NULL, NULL);
+    if (!sws) {
+        LOGE("Screenshot: sws_getContext failed");
+        SDL_DestroySurface(surf);
+        return NULL;
+    }
+
+    uint8_t *dst_data[4] = {surf->pixels, NULL, NULL, NULL};
+    int dst_linesize[4] = {surf->pitch, 0, 0, 0};
+    sws_scale(sws, (const uint8_t *const *) frame->data, frame->linesize, 0,
+              frame->height, dst_data, dst_linesize);
+    sws_freeContext(sws);
+    return surf;
+}
+
 static void
-action_screenshot(struct sc_toolbar *tb) {
-    if (!tb->serial) {
-        LOGW("Screenshot: no device serial");
+screenshot_capture_and_toast(struct sc_toolbar *tb) {
+    if (!tb->screen || !tb->screen->frame) {
+        LOGW("Screenshot: no decoded frame yet");
         return;
     }
 
@@ -657,59 +709,42 @@ action_screenshot(struct sc_toolbar *tb) {
         return;
     }
 
-    const char *const argv[] = {
-        sc_adb_get_executable(), "-s", tb->serial, "exec-out", "screencap",
-        "-p", NULL,
-    };
-
-    sc_pid pid;
-    sc_pipe pout;
-    enum sc_process_result r =
-        sc_process_execute_p(argv, &pid, SC_PROCESS_NO_STDERR, NULL, &pout,
-                             NULL);
-    if (r != SC_PROCESS_SUCCESS) {
-        LOGE("Screenshot failed to start");
+    SDL_Surface *surf = surface_from_video_frame(tb->screen->frame);
+    if (!surf) {
+        LOGE("Screenshot: could not convert video frame");
         free(path);
         return;
     }
 
-    FILE *f = fopen(path, "wb");
-    if (!f) {
+    bool saved = SDL_SavePNG(surf, path);
+    if (!saved) {
         char *fallback = make_timestamped_path_fallback_home("scrcpy", "png");
         if (fallback) {
             free(path);
             path = fallback;
-            f = fopen(path, "wb");
+            saved = SDL_SavePNG(surf, path);
         }
     }
-    if (!f) {
-        LOGE("Could not create screenshot file: %s", path);
-        sc_pipe_close(pout);
-        sc_process_close(pid);
+    SDL_DestroySurface(surf);
+
+    if (!saved) {
+        LOGE("Screenshot: could not save PNG: %s", SDL_GetError());
         free(path);
         return;
     }
 
-    char buf[8192];
-    ssize_t n;
-    size_t total = 0;
-    while ((n = sc_pipe_read(pout, buf, sizeof(buf))) > 0) {
-        fwrite(buf, 1, (size_t) n, f);
-        total += (size_t) n;
-    }
-    fclose(f);
-    sc_pipe_close(pout);
-    sc_process_close(pid);
-
-    if (total == 0) {
-        LOGE("Screenshot produced empty file");
-        remove(path);
-        free(path);
-        return;
-    }
-    LOGI("Screenshot saved: %s (%zu bytes)", path, total);
-    open_screenshot_toast(tb, path);
+    LOGI("Screenshot saved: %s", path);
+    // Defer toast window creation to the next flush — creating an SDL window
+    // in the same turn as a heavy encode can still stress the session.
+    snprintf(tb->toast_path, sizeof(tb->toast_path), "%s", path);
+    tb->pending_toast = true;
     free(path);
+}
+
+static void
+action_screenshot(struct sc_toolbar *tb) {
+    // Always defer — never capture or create windows from the click handler.
+    tb->pending_screenshot = true;
 }
 
 static void
@@ -1954,6 +1989,13 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
         }
     }
 
+    const char *test_shot = getenv("SCRCPY_TEST_SCREENSHOT");
+    if (test_shot && test_shot[0] && strcmp(test_shot, "0") != 0) {
+        tb->test_screenshot_at_ms =
+            (uint32_t) SC_TICK_TO_MS(sc_tick_now()) + 2000;
+        LOGI("Screenshot: scheduled test capture via SCRCPY_TEST_SCREENSHOT");
+    }
+
     return true;
 }
 
@@ -2185,10 +2227,37 @@ sc_toolbar_tick(struct sc_toolbar *tb) {
     if (!tb || !tb->enabled) {
         return;
     }
+
+    uint32_t now = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
+
+    if (tb->test_screenshot_at_ms && now >= tb->test_screenshot_at_ms) {
+        tb->test_screenshot_at_ms = 0;
+        // Always defer — tick runs inside sc_screen_render
+        tb->pending_screenshot = true;
+    }
+
     if (tb->show_toast && !tb->toast_pinned && tb->toast_hide_at_ms) {
-        uint32_t now = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
         if (now >= tb->toast_hide_at_ms) {
             close_toast(tb);
+        }
+    }
+}
+
+void
+sc_toolbar_flush_pending(struct sc_toolbar *tb) {
+    if (!tb || !tb->enabled) {
+        return;
+    }
+    if (tb->pending_screenshot) {
+        tb->pending_screenshot = false;
+        screenshot_capture_and_toast(tb);
+        // Toast opens on the next flush so CreateWindow is not same-turn.
+        return;
+    }
+    if (tb->pending_toast) {
+        tb->pending_toast = false;
+        if (tb->toast_path[0]) {
+            open_screenshot_toast(tb, tb->toast_path);
         }
     }
 }

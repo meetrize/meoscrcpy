@@ -149,6 +149,7 @@ dependencies = [
     dependency('libavformat', version: '>= 60.3', static: static),
     dependency('libavcodec', version: '>= 60.3', static: static),
     dependency('libavutil', version: '>= 58.2', static: static),
+    dependency('libswscale', static: static),
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
     dependency('sdl3-ttf', version: '>= 3.2.0', static: static),
