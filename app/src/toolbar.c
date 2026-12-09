@@ -779,6 +779,9 @@ apply_window_title(struct sc_toolbar *tb, const char *title) {
     snprintf(tb->custom_title, sizeof(tb->custom_title), "%s", title);
     SDL_SetWindowTitle(tb->screen->window, tb->custom_title);
     LOGI("Window title set to: %s", tb->custom_title);
+#ifdef __APPLE__
+    sc_macos_notify_window_title(tb->custom_title);
+#endif
 }
 
 // Scale a full-color icon (e.g. default.png) to the Dock size.
@@ -1649,6 +1652,16 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
 
     for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
         tb->icons[i] = load_icon_texture(tb->renderer, ICON_FILES[i]);
+    }
+
+    // Optional e2e: SCRCPY_TEST_PHONE_ICON=<0..6> applies that icon at startup
+    // so MeoLaunch taskbar / Dock updates can be verified without UI clicks.
+    const char *test_icon = getenv("SCRCPY_TEST_PHONE_ICON");
+    if (test_icon && *test_icon) {
+        int idx = atoi(test_icon);
+        if (idx >= 0 && idx < SC_PHONE_ICON_COUNT) {
+            apply_phone_icon(tb, idx);
+        }
     }
 
     return true;

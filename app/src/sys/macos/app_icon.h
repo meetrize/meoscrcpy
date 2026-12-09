@@ -8,8 +8,13 @@
 
 #ifdef __APPLE__
 // Update Dock / Cmd+Tab app icon (and optional window miniwindow icon).
+// Also notifies MeoLaunch with the PNG path and optional window title.
 bool
 sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window);
+
+// Notify MeoLaunch of the current window title for taskbar chips.
+void
+sc_macos_notify_window_title(const char *title);
 #endif
 
 #endif

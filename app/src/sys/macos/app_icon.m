@@ -6,6 +6,10 @@
 #include <string.h>
 #include <unistd.h>
 
+// Must match MeoLaunch MLTaskbarRuntimeIconNotification
+static NSString *const kMeoLaunchRuntimeIconNotification =
+    @"com.meetrice.meolaunch.taskbar.runtimeIcon";
+
 static NSImageView *
 sc_macos_make_dock_image_view(NSImage *image) {
     NSImageView *view =
@@ -16,30 +20,87 @@ sc_macos_make_dock_image_view(NSImage *image) {
 }
 
 static NSImage *
-sc_macos_nsimage_from_surface(SDL_Surface *surface) {
-    if (!surface || surface->w <= 0 || surface->h <= 0) {
+sc_macos_nsimage_from_png_path(const char *path) {
+    if (!path) {
         return nil;
     }
-
-    // Round-trip through PNG so Cocoa gets a well-formed bitmap (avoids
-    // SDL RGBA byte-order / NSBitmapImageRep mismatches that yield a blank
-    // tile while leaving the previous Dock icon unchanged).
-    char path[] = "/tmp/scrcpy-dock-icon-XXXXXX.png";
-    int fd = mkstemps(path, 4); // keep ".png"
-    if (fd < 0) {
-        return nil;
-    }
-    close(fd);
-
-    if (!SDL_SavePNG(surface, path)) {
-        unlink(path);
-        return nil;
-    }
-
     NSString *nsPath = [NSString stringWithUTF8String:path];
-    NSImage *image = [[NSImage alloc] initWithContentsOfFile:nsPath];
-    unlink(path);
-    return image;
+    return [[NSImage alloc] initWithContentsOfFile:nsPath];
+}
+
+static char *
+sc_macos_write_icon_png(SDL_Surface *surface) {
+    if (!surface || surface->w <= 0 || surface->h <= 0) {
+        return NULL;
+    }
+
+    char *path = NULL;
+    if (asprintf(&path, "/tmp/scrcpy-meolaunch-icon-%d.png", (int) getpid()) < 0) {
+        return NULL;
+    }
+    if (!SDL_SavePNG(surface, path)) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static NSMutableDictionary *
+sc_macos_meolaunch_userinfo(void) {
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[@"pid"] = @((int) getpid());
+
+    NSRunningApplication *selfApp = [NSRunningApplication currentApplication];
+    NSString *appPath = selfApp.bundleURL.path;
+    if (appPath.length == 0) {
+        appPath = selfApp.executableURL.path;
+    }
+    if (appPath.length > 0) {
+        info[@"path"] = appPath.stringByStandardizingPath;
+    }
+    return info;
+}
+
+static void
+sc_macos_post_meolaunch(NSDictionary *info) {
+    if (!info.count) {
+        return;
+    }
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:kMeoLaunchRuntimeIconNotification
+                      object:nil
+                    userInfo:info
+          deliverImmediately:YES];
+}
+
+static void
+sc_macos_notify_meolaunch_icon(const char *png_path, const char *title) {
+    NSMutableDictionary *info = sc_macos_meolaunch_userinfo();
+    if (png_path) {
+        info[@"pngPath"] = [NSString stringWithUTF8String:png_path];
+    }
+    if (title && title[0]) {
+        info[@"title"] = [NSString stringWithUTF8String:title];
+    }
+    sc_macos_post_meolaunch(info);
+}
+
+void
+sc_macos_notify_window_title(const char *title) {
+    if (!title || !title[0]) {
+        return;
+    }
+    NSMutableDictionary *info = sc_macos_meolaunch_userinfo();
+    info[@"title"] = [NSString stringWithUTF8String:title];
+
+    void (^post)(void) = ^{
+        sc_macos_post_meolaunch(info);
+    };
+    if ([NSThread isMainThread]) {
+        post();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), post);
+    }
 }
 
 static void
@@ -50,8 +111,6 @@ sc_macos_apply_dock_image(NSImage *image, SDL_Window *window) {
 
     [NSApp setApplicationIconImage:image];
 
-    // Force Dock redraw; Cocoa does not always refresh after
-    // setApplicationIconImage alone.
     NSDockTile *tile = [NSApp dockTile];
     [tile setContentView:sc_macos_make_dock_image_view(image)];
     [tile display];
@@ -75,13 +134,25 @@ sc_macos_apply_dock_image(NSImage *image, SDL_Window *window) {
 
 bool
 sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window) {
-    NSImage *image = sc_macos_nsimage_from_surface(surface);
-    if (!image) {
+    char *png_path = sc_macos_write_icon_png(surface);
+    if (!png_path) {
         return false;
+    }
+
+    NSImage *image = sc_macos_nsimage_from_png_path(png_path);
+    if (!image) {
+        free(png_path);
+        return false;
+    }
+
+    const char *title = NULL;
+    if (window) {
+        title = SDL_GetWindowTitle(window);
     }
 
     void (^apply)(void) = ^{
         sc_macos_apply_dock_image(image, window);
+        sc_macos_notify_meolaunch_icon(png_path, title);
     };
 
     if ([NSThread isMainThread]) {
@@ -90,5 +161,6 @@ sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window) {
         dispatch_sync(dispatch_get_main_queue(), apply);
     }
 
+    free(png_path);
     return true;
 }
