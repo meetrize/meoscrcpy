@@ -20,6 +20,10 @@ sc_macos_notify_window_title(const char *title);
 bool
 sc_macos_get_window_frame(SDL_Window *window, int *x, int *y, int *w, int *h);
 
+// Make an SDL window truly transparent outside drawn content (rounded UI).
+void
+sc_macos_set_window_transparent(SDL_Window *window, bool transparent);
+
 #endif
 
 #endif

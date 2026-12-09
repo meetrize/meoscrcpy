@@ -1,6 +1,7 @@
 #include "toolbar.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,7 +88,7 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 
 #define SC_TB_ICON_SIZE 18
 #define SC_TB_SLOT 26
-#define SC_TB_PAD_Y 4
+#define SC_TB_PAD_Y 6
 #define SC_TB_OPACITY_W 168
 #define SC_TB_OPACITY_H 28
 #define SC_TB_INFO_W 300
@@ -104,7 +105,215 @@ toolbar_visible_count(const struct sc_toolbar *tb) {
 
 static int
 toolbar_fixed_height(const struct sc_toolbar *tb) {
-    return SC_TB_PAD_Y * 2 + toolbar_visible_count(tb) * SC_TB_SLOT;
+    // Collapsed: square chip so it can be a fully rounded capsule
+    if (tb->collapsed) {
+        return SC_TOOLBAR_WIDTH;
+    }
+    return SC_TB_PAD_Y * 2 + SC_TOOLBAR_BTN_COUNT * SC_TB_SLOT;
+}
+
+// Signed distance to a rounded rectangle centered at (cx,cy).
+static float
+sd_round_box(float px, float py, float cx, float cy,
+             float half_w, float half_h, float radius) {
+    float dx = fabsf(px - cx) - (half_w - radius);
+    float dy = fabsf(py - cy) - (half_h - radius);
+    float ax = fmaxf(dx, 0.0f);
+    float ay = fmaxf(dy, 0.0f);
+    return hypotf(ax, ay) + fminf(fmaxf(dx, dy), 0.0f) - radius;
+}
+
+static float
+clampf_aa(float v, float lo, float hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+// Anti-aliased capsule into an RGBA8888 buffer (premultiplied-ish coverage).
+static void
+rasterize_capsule_rgba(uint8_t *pixels, int w, int h, float radius,
+                       float border_w,
+                       Uint8 fr, Uint8 fg, Uint8 fb,
+                       Uint8 br, Uint8 bg, Uint8 bb) {
+    if (!pixels || w <= 0 || h <= 0) {
+        return;
+    }
+    float max_r = fminf((float) w, (float) h) * 0.5f;
+    if (radius > max_r) {
+        radius = max_r;
+    }
+    if (border_w < 0.75f) {
+        border_w = 0.75f;
+    }
+    float cx = (float) w * 0.5f;
+    float cy = (float) h * 0.5f;
+    float hw = (float) w * 0.5f;
+    float hh = (float) h * 0.5f;
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float sd = sd_round_box((float) x + 0.5f, (float) y + 0.5f,
+                                    cx, cy, hw, hh, radius);
+            // Coverage of outer shape and of the inset fill (border ring)
+            float a_outer = clampf_aa(0.5f - sd, 0.0f, 1.0f);
+            float a_inner = clampf_aa(0.5f - (sd + border_w), 0.0f, 1.0f);
+            float a_border = a_outer - a_inner;
+
+            float rf = fr * a_inner + br * a_border;
+            float gf = fg * a_inner + bg * a_border;
+            float bf = fb * a_inner + bb * a_border;
+            float af = a_outer;
+
+            int i = (y * w + x) * 4;
+            pixels[i + 0] = (uint8_t) (rf + 0.5f);
+            pixels[i + 1] = (uint8_t) (gf + 0.5f);
+            pixels[i + 2] = (uint8_t) (bf + 0.5f);
+            pixels[i + 3] = (uint8_t) (af * 255.0f + 0.5f);
+        }
+    }
+}
+
+static SDL_Texture *
+create_capsule_texture(SDL_Renderer *renderer, int w, int h, float radius,
+                       float border_w,
+                       Uint8 fr, Uint8 fg, Uint8 fb,
+                       Uint8 br, Uint8 bg, Uint8 bb) {
+    if (!renderer || w <= 0 || h <= 0) {
+        return NULL;
+    }
+    size_t nbytes = (size_t) w * (size_t) h * 4;
+    uint8_t *pixels = malloc(nbytes);
+    if (!pixels) {
+        LOG_OOM();
+        return NULL;
+    }
+    rasterize_capsule_rgba(pixels, w, h, radius, border_w,
+                           fr, fg, fb, br, bg, bb);
+
+    SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                         SDL_TEXTUREACCESS_STATIC, w, h);
+    if (!tex) {
+        free(pixels);
+        return NULL;
+    }
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+    if (!SDL_UpdateTexture(tex, NULL, pixels, w * 4)) {
+        SDL_DestroyTexture(tex);
+        free(pixels);
+        return NULL;
+    }
+    free(pixels);
+    return tex;
+}
+
+enum sc_chip_style {
+    SC_CHIP_HOVER = 0,
+    SC_CHIP_ACTIVE,
+    SC_CHIP_RECORD,
+    SC_CHIP_COUNT,
+};
+
+// Cached main toolbar capsule + hover chips (rebuild when size changes)
+static SDL_Texture *g_toolbar_capsule_tex;
+static int g_toolbar_capsule_w;
+static int g_toolbar_capsule_h;
+static SDL_Texture *g_chip_tex[SC_CHIP_COUNT];
+static int g_chip_w;
+static int g_chip_h;
+
+static void
+toolbar_capsule_cache_clear(void) {
+    if (g_toolbar_capsule_tex) {
+        SDL_DestroyTexture(g_toolbar_capsule_tex);
+        g_toolbar_capsule_tex = NULL;
+    }
+    g_toolbar_capsule_w = 0;
+    g_toolbar_capsule_h = 0;
+    for (int i = 0; i < SC_CHIP_COUNT; ++i) {
+        if (g_chip_tex[i]) {
+            SDL_DestroyTexture(g_chip_tex[i]);
+            g_chip_tex[i] = NULL;
+        }
+    }
+    g_chip_w = 0;
+    g_chip_h = 0;
+}
+
+static void
+ensure_chip_textures(SDL_Renderer *r, int logical_w, int logical_h,
+                     float scale) {
+    if (scale < 1.0f) {
+        scale = 1.0f;
+    }
+    int pw = (int) ceilf((float) logical_w * scale);
+    int ph = (int) ceilf((float) logical_h * scale);
+    if (g_chip_tex[0] && g_chip_w == pw && g_chip_h == ph) {
+        return;
+    }
+    for (int i = 0; i < SC_CHIP_COUNT; ++i) {
+        if (g_chip_tex[i]) {
+            SDL_DestroyTexture(g_chip_tex[i]);
+            g_chip_tex[i] = NULL;
+        }
+    }
+    float radius = fminf((float) pw, (float) ph) * 0.5f;
+    float border = 1.0f * scale;
+    g_chip_tex[SC_CHIP_HOVER] =
+        create_capsule_texture(r, pw, ph, radius, border,
+                               236, 240, 245, 210, 216, 224);
+    g_chip_tex[SC_CHIP_ACTIVE] =
+        create_capsule_texture(r, pw, ph, radius, border,
+                               232, 238, 246, 200, 210, 224);
+    g_chip_tex[SC_CHIP_RECORD] =
+        create_capsule_texture(r, pw, ph, radius, border,
+                               255, 236, 236, 240, 200, 200);
+    g_chip_w = pw;
+    g_chip_h = ph;
+}
+
+static void
+draw_chip_aa(SDL_Renderer *r, SDL_FRect rect, enum sc_chip_style style,
+             float scale) {
+    int lw = (int) ceilf(rect.w);
+    int lh = (int) ceilf(rect.h);
+    ensure_chip_textures(r, lw, lh, scale);
+    SDL_Texture *tex = g_chip_tex[style];
+    if (!tex) {
+        return;
+    }
+    SDL_RenderTexture(r, tex, NULL, &rect);
+}
+
+static void
+draw_toolbar_capsule_cached(SDL_Renderer *r, int tw, int th, float scale) {
+    if (scale < 1.0f) {
+        scale = 1.0f;
+    }
+    int pw = (int) ceilf((float) tw * scale);
+    int ph = (int) ceilf((float) th * scale);
+    if (!g_toolbar_capsule_tex
+            || g_toolbar_capsule_w != pw
+            || g_toolbar_capsule_h != ph) {
+        toolbar_capsule_cache_clear();
+        float radius = fminf((float) pw, (float) ph) * 0.5f;
+        g_toolbar_capsule_tex =
+            create_capsule_texture(r, pw, ph, radius, 1.25f * scale,
+                                   250, 251, 252,
+                                   205, 210, 218);
+        g_toolbar_capsule_w = pw;
+        g_toolbar_capsule_h = ph;
+    }
+    if (!g_toolbar_capsule_tex) {
+        return;
+    }
+    SDL_FRect dst = {0, 0, (float) tw, (float) th};
+    SDL_RenderTexture(r, g_toolbar_capsule_tex, NULL, &dst);
 }
 
 static char *resolve_icon_path(const char *relative);
@@ -820,7 +1029,7 @@ load_icon_texture(SDL_Renderer *renderer, const char *relative) {
 }
 
 static void
-get_button_rect(int index, SDL_FRect *rect) {
+get_button_rect(const struct sc_toolbar *tb, int index, SDL_FRect *rect) {
     float size = (float) SC_TB_ICON_SIZE + 6.0f;
     if (size > (float) SC_TB_SLOT - 2.0f) {
         size = (float) SC_TB_SLOT - 2.0f;
@@ -828,8 +1037,13 @@ get_button_rect(int index, SDL_FRect *rect) {
     rect->w = size;
     rect->h = size;
     rect->x = (SC_TOOLBAR_WIDTH - size) / 2.0f;
-    rect->y = (float) SC_TB_PAD_Y + (float) index * (float) SC_TB_SLOT
-            + ((float) SC_TB_SLOT - size) / 2.0f;
+    if (tb->collapsed) {
+        // Center the single fold button inside the square chip
+        rect->y = ((float) SC_TOOLBAR_WIDTH - size) / 2.0f;
+    } else {
+        rect->y = (float) SC_TB_PAD_Y + (float) index * (float) SC_TB_SLOT
+                + ((float) SC_TB_SLOT - size) / 2.0f;
+    }
 }
 
 static int
@@ -837,7 +1051,7 @@ hit_test_button(const struct sc_toolbar *tb, float x, float y) {
     int count = toolbar_visible_count(tb);
     for (int i = 0; i < count; ++i) {
         SDL_FRect r;
-        get_button_rect(i, &r);
+        get_button_rect(tb, i, &r);
         // Expand hit area slightly
         if (x >= 0 && x < SC_TOOLBAR_WIDTH
                 && y >= r.y - 2 && y < r.y + r.h + 2) {
@@ -945,7 +1159,7 @@ opacity_slider_position(struct sc_toolbar *tb, int *out_x, int *out_y) {
         SDL_GetWindowPosition(tb->window, &x, &y);
         SDL_GetWindowSize(tb->window, &tw, &th);
         SDL_FRect btn;
-        get_button_rect(SC_TB_OPACITY, &btn);
+        get_button_rect(tb, SC_TB_OPACITY, &btn);
         x = x + tw + 8;
         y = y + (int) btn.y + (int) ((btn.h - SC_TB_OPACITY_H) / 2);
     } else {
@@ -1473,7 +1687,8 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
     // Do NOT use ALWAYS_ON_TOP by default — it must follow the main window
     // stacking order (via SDL_SetWindowParent).
     uint32_t flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIDDEN
-                   | SDL_WINDOW_UTILITY | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+                   | SDL_WINDOW_UTILITY | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                   | SDL_WINDOW_TRANSPARENT;
     if (tb->always_on_top) {
         flags |= SDL_WINDOW_ALWAYS_ON_TOP;
     }
@@ -1483,6 +1698,9 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
         LOGE("Could not create toolbar window: %s", SDL_GetError());
         return false;
     }
+#ifdef __APPLE__
+    sc_macos_set_window_transparent(tb->window, true);
+#endif
 
     // Attach to the main window so z-order / focus follow the parent
     if (tb->screen && tb->screen->window) {
@@ -1498,6 +1716,7 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
         tb->window = NULL;
         return false;
     }
+    SDL_SetRenderDrawBlendMode(tb->renderer, SDL_BLENDMODE_BLEND);
 
     for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
         tb->icons[i] = load_icon_texture(tb->renderer, ICON_FILES[i]);
@@ -1538,6 +1757,8 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
     close_settings_popup(tb);
+
+    toolbar_capsule_cache_clear();
 
     for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
         if (tb->icons[i]) {
@@ -1648,32 +1869,39 @@ sc_toolbar_render(struct sc_toolbar *tb) {
     }
     SDL_SetRenderScale(tb->renderer, scale, scale);
 
-    SDL_SetRenderDrawColor(tb->renderer, 245, 245, 245, 255);
+    // Transparent outside the capsule
+    SDL_SetRenderDrawColor(tb->renderer, 0, 0, 0, 0);
     SDL_RenderClear(tb->renderer);
 
-    SDL_SetRenderDrawColor(tb->renderer, 210, 210, 210, 255);
-    SDL_RenderLine(tb->renderer, 0, 0, 0, (float) th);
+    draw_toolbar_capsule_cached(tb->renderer, tw, th, scale);
 
     int visible = toolbar_visible_count(tb);
     for (int i = 0; i < visible; ++i) {
         SDL_FRect btn;
-        get_button_rect(i, &btn);
+        get_button_rect(tb, i, &btn);
 
-        bool active = (i == SC_TB_COLLAPSE && tb->collapsed)
-                   || (i == SC_TB_RECORD && tb->recording)
+        bool active = (i == SC_TB_RECORD && tb->recording)
                    || (i == SC_TB_PRIVACY && tb->privacy_mode)
                    || (i == SC_TB_PIN && tb->always_on_top)
                    || (i == SC_TB_OPACITY && tb->show_opacity_slider)
                    || (i == SC_TB_INFO && tb->show_info_panel)
                    || (i == SC_TB_SETTINGS && tb->show_settings_panel);
+        bool hovered = (i == tb->hover_index || i == tb->pressed_index);
 
-        if (i == tb->hover_index || i == tb->pressed_index || active) {
-            SDL_SetRenderDrawColor(tb->renderer,
-                                   active ? 255 : 230,
-                                   active ? 230 : 230,
-                                   active ? 230 : 230, 255);
-            SDL_FRect bg = {2, btn.y - 2, SC_TOOLBAR_WIDTH - 4, btn.h + 4};
-            SDL_RenderFillRect(tb->renderer, &bg);
+        if (hovered || active) {
+            SDL_FRect chip = {
+                4.0f,
+                btn.y - 2.0f,
+                (float) SC_TOOLBAR_WIDTH - 8.0f,
+                btn.h + 4.0f,
+            };
+            enum sc_chip_style style = SC_CHIP_HOVER;
+            if (active && i == SC_TB_RECORD) {
+                style = SC_CHIP_RECORD;
+            } else if (active) {
+                style = SC_CHIP_ACTIVE;
+            }
+            draw_chip_aa(tb->renderer, chip, style, scale);
         }
 
         if (tb->icons[i]) {
@@ -1690,7 +1918,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
             if (active && i == SC_TB_RECORD) {
                 SDL_SetTextureColorMod(tb->icons[i], 220, 40, 40);
             } else {
-                SDL_SetTextureColorMod(tb->icons[i], 66, 66, 66);
+                SDL_SetTextureColorMod(tb->icons[i], 70, 74, 82);
             }
             // Collapse icon faces left when expanded; flip when collapsed
             if (i == SC_TB_COLLAPSE && tb->collapsed) {
@@ -1701,15 +1929,10 @@ sc_toolbar_render(struct sc_toolbar *tb) {
             }
         }
 
-        if (!tb->collapsed && i == SC_TB_COLLAPSE) {
+        if (!tb->collapsed && (i == SC_TB_COLLAPSE || i == SC_TB_POWER)) {
             float y = btn.y + btn.h + 3;
-            SDL_SetRenderDrawColor(tb->renderer, 200, 200, 200, 255);
-            SDL_RenderLine(tb->renderer, 8, y, SC_TOOLBAR_WIDTH - 8, y);
-        }
-        if (!tb->collapsed && i == SC_TB_POWER) {
-            float y = btn.y + btn.h + 3;
-            SDL_SetRenderDrawColor(tb->renderer, 200, 200, 200, 255);
-            SDL_RenderLine(tb->renderer, 8, y, SC_TOOLBAR_WIDTH - 8, y);
+            SDL_SetRenderDrawColor(tb->renderer, 220, 224, 230, 255);
+            SDL_RenderLine(tb->renderer, 10, y, SC_TOOLBAR_WIDTH - 10, y);
         }
     }
 

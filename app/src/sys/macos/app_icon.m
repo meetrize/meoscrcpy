@@ -132,6 +132,30 @@ sc_macos_apply_dock_image(NSImage *image, SDL_Window *window) {
     [win_tile display];
 }
 
+void
+sc_macos_set_window_transparent(SDL_Window *window, bool transparent) {
+    if (!window) {
+        return;
+    }
+    void (^apply)(void) = ^{
+        SDL_PropertiesID props = SDL_GetWindowProperties(window);
+        NSWindow *nsw = (__bridge NSWindow *) SDL_GetPointerProperty(
+            props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+        if (!nsw) {
+            return;
+        }
+        [nsw setOpaque:!transparent];
+        [nsw setBackgroundColor:transparent ? [NSColor clearColor]
+                                            : [NSColor windowBackgroundColor]];
+        [nsw setHasShadow:transparent];
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), apply);
+    }
+}
+
 bool
 sc_macos_get_window_frame(SDL_Window *window, int *x, int *y, int *w, int *h) {
     if (!window || !x || !y || !w || !h) {
