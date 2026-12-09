@@ -41,7 +41,6 @@ enum sc_toolbar_action {
     SC_TB_PIN,
     SC_TB_OPACITY,
     SC_TB_INFO,
-    SC_TB_AUTOHIDE,
     SC_TB_SETTINGS,
 };
 
@@ -61,7 +60,6 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/pin.png",
     "toolbar/opacity.png",
     "toolbar/info.png",
-    "toolbar/autohide.png",
     "toolbar/settings.png",
 };
 
@@ -92,9 +90,6 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 #define SC_TB_INFO_H 340
 #define SC_TB_SETTINGS_W 360
 #define SC_TB_SETTINGS_H 420
-#define SC_EDGE_THRESHOLD 24
-#define SC_EDGE_PEEK 8
-#define SC_EDGE_HIDE_DELAY_MS 600
 #define SC_APP_ICON_SIZE 256
 #define SC_CARET_BLINK_MS 530
 
@@ -611,163 +606,6 @@ apply_opacity(struct sc_toolbar *tb) {
     bool ok = SDL_SetWindowOpacity(tb->screen->window, tb->opacity);
     if (!ok) {
         LOGW("Could not set window opacity: %s", SDL_GetError());
-    }
-}
-
-static bool
-get_display_bounds_for_window(SDL_Window *window, SDL_Rect *bounds) {
-    SDL_DisplayID display = SDL_GetDisplayForWindow(window);
-    if (!display) {
-        display = SDL_GetPrimaryDisplay();
-    }
-    if (!display) {
-        return false;
-    }
-    return SDL_GetDisplayUsableBounds(display, bounds);
-}
-
-static enum sc_edge_side
-detect_near_edge(SDL_Window *window) {
-    SDL_Rect bounds;
-    if (!get_display_bounds_for_window(window, &bounds)) {
-        return SC_EDGE_NONE;
-    }
-    int x, y, w, h;
-    SDL_GetWindowPosition(window, &x, &y);
-    SDL_GetWindowSize(window, &w, &h);
-
-    int dist_l = x - bounds.x;
-    int dist_r = (bounds.x + bounds.w) - (x + w);
-    int dist_t = y - bounds.y;
-    int dist_b = (bounds.y + bounds.h) - (y + h);
-
-    int best = SC_EDGE_THRESHOLD + 1;
-    enum sc_edge_side edge = SC_EDGE_NONE;
-    if (dist_l <= SC_EDGE_THRESHOLD && dist_l < best) {
-        best = dist_l;
-        edge = SC_EDGE_LEFT;
-    }
-    if (dist_r <= SC_EDGE_THRESHOLD && dist_r < best) {
-        best = dist_r;
-        edge = SC_EDGE_RIGHT;
-    }
-    if (dist_t <= SC_EDGE_THRESHOLD && dist_t < best) {
-        best = dist_t;
-        edge = SC_EDGE_TOP;
-    }
-    if (dist_b <= SC_EDGE_THRESHOLD && dist_b < best) {
-        edge = SC_EDGE_BOTTOM;
-    }
-    return edge;
-}
-
-static void
-edge_restore(struct sc_toolbar *tb) {
-    if (!tb->edge_hidden || !tb->screen || !tb->screen->window) {
-        return;
-    }
-    SDL_SetWindowPosition(tb->screen->window, tb->saved_x, tb->saved_y);
-    SDL_SetWindowSize(tb->screen->window, tb->saved_w, tb->saved_h);
-    tb->edge_hidden = false;
-    tb->hide_edge = SC_EDGE_NONE;
-    if (tb->window) {
-        sc_sdl_show_window(tb->window);
-    }
-    sc_toolbar_sync(tb);
-    sc_toolbar_render(tb);
-    LOGD("Edge auto-hide: restored");
-}
-
-static void
-edge_hide(struct sc_toolbar *tb) {
-    if (!tb->edge_auto_hide || tb->edge_hidden || !tb->screen
-            || !tb->screen->window) {
-        return;
-    }
-    if (SDL_GetWindowFlags(tb->screen->window) & SDL_WINDOW_FULLSCREEN) {
-        return;
-    }
-
-    enum sc_edge_side edge = detect_near_edge(tb->screen->window);
-    if (edge == SC_EDGE_NONE) {
-        return;
-    }
-
-    SDL_Rect bounds;
-    if (!get_display_bounds_for_window(tb->screen->window, &bounds)) {
-        return;
-    }
-
-    int x, y, w, h;
-    SDL_GetWindowPosition(tb->screen->window, &x, &y);
-    SDL_GetWindowSize(tb->screen->window, &w, &h);
-    tb->saved_x = x;
-    tb->saved_y = y;
-    tb->saved_w = w;
-    tb->saved_h = h;
-    tb->hide_edge = edge;
-
-    int nx = x;
-    int ny = y;
-    switch (edge) {
-        case SC_EDGE_LEFT:
-            nx = bounds.x - w + SC_EDGE_PEEK;
-            break;
-        case SC_EDGE_RIGHT:
-            nx = bounds.x + bounds.w - SC_EDGE_PEEK;
-            break;
-        case SC_EDGE_TOP:
-            ny = bounds.y - h + SC_EDGE_PEEK;
-            break;
-        case SC_EDGE_BOTTOM:
-            ny = bounds.y + bounds.h - SC_EDGE_PEEK;
-            break;
-        default:
-            break;
-    }
-
-    // Hide toolbar while collapsed
-    if (tb->window) {
-        sc_sdl_hide_window(tb->window);
-    }
-    close_opacity_popup(tb);
-    close_info_popup(tb);
-    close_settings_popup(tb);
-
-    SDL_SetWindowPosition(tb->screen->window, nx, ny);
-    tb->edge_hidden = true;
-    LOGI("Edge auto-hide: hidden to %s",
-         edge == SC_EDGE_LEFT ? "left" :
-         edge == SC_EDGE_RIGHT ? "right" :
-         edge == SC_EDGE_TOP ? "top" : "bottom");
-}
-
-static bool
-mouse_near_hidden_edge(struct sc_toolbar *tb) {
-    if (!tb->edge_hidden) {
-        return false;
-    }
-    SDL_Rect bounds;
-    if (!get_display_bounds_for_window(tb->screen->window, &bounds)) {
-        return false;
-    }
-    float mx, my;
-    SDL_GetGlobalMouseState(&mx, &my);
-    int mxi = (int) mx;
-    int myi = (int) my;
-    const int zone = 16;
-
-    switch (tb->hide_edge) {
-        case SC_EDGE_LEFT:
-            return mxi <= bounds.x + zone;
-        case SC_EDGE_RIGHT:
-            return mxi >= bounds.x + bounds.w - zone;
-        case SC_EDGE_TOP:
-            return myi <= bounds.y + zone;
-        case SC_EDGE_BOTTOM:
-            return myi >= bounds.y + bounds.h - zone;
-        default:
-            return false;
     }
 }
 
@@ -1479,8 +1317,8 @@ render_settings_popup(struct sc_toolbar *tb) {
                          hint);
     }
 
-    render_text_line(tb, r, "提示: 贴边隐藏需窗口靠近屏幕边缘", 16,
-                     SC_TB_SETTINGS_H - 36, hint);
+    render_text_line(tb, r, "提示: 贴边隐藏支持左/右/上边缘，鼠标移到该边滑出",
+                     16, SC_TB_SETTINGS_H - 36, hint);
 
     SDL_RenderPresent(r);
 }
@@ -1540,14 +1378,6 @@ activate_button(struct sc_toolbar *tb, int index) {
             } else {
                 open_info_popup(tb);
             }
-            break;
-        case SC_TB_AUTOHIDE:
-            tb->edge_auto_hide = !tb->edge_auto_hide;
-            if (!tb->edge_auto_hide && tb->edge_hidden) {
-                edge_restore(tb);
-            }
-            LOGI("Edge auto-hide %s",
-                 tb->edge_auto_hide ? "enabled" : "disabled");
             break;
         case SC_TB_SETTINGS:
             if (tb->show_settings_panel) {
@@ -1735,14 +1565,6 @@ sc_toolbar_sync(struct sc_toolbar *tb) {
         return;
     }
 
-    // While edge-hidden, keep toolbar hidden and skip docking
-    if (tb->edge_hidden) {
-        if (!(SDL_GetWindowFlags(tb->window) & SDL_WINDOW_HIDDEN)) {
-            sc_sdl_hide_window(tb->window);
-        }
-        return;
-    }
-
     int mx, my, mw, mh;
     SDL_GetWindowPosition(tb->screen->window, &mx, &my);
     SDL_GetWindowSize(tb->screen->window, &mw, &mh);
@@ -1803,7 +1625,6 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                    || (i == SC_TB_PIN && tb->always_on_top)
                    || (i == SC_TB_OPACITY && tb->show_opacity_slider)
                    || (i == SC_TB_INFO && tb->show_info_panel)
-                   || (i == SC_TB_AUTOHIDE && tb->edge_auto_hide)
                    || (i == SC_TB_SETTINGS && tb->show_settings_panel);
 
         if (i == tb->hover_index || i == tb->pressed_index || active) {
@@ -1850,40 +1671,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
 
 void
 sc_toolbar_tick(struct sc_toolbar *tb) {
-    if (!tb || !tb->enabled || !tb->screen || !tb->screen->window) {
-        return;
-    }
-
-    if (tb->edge_hidden) {
-        if (mouse_near_hidden_edge(tb)) {
-            edge_restore(tb);
-        }
-        return;
-    }
-
-    if (!tb->edge_auto_hide || tb->edge_hidden) {
-        return;
-    }
-
-    // Hide after delay when focus is lost and cursor is away
-    if (tb->hide_after_ms) {
-        uint32_t now = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
-        if (now >= tb->hide_after_ms) {
-            float mx, my;
-            SDL_GetGlobalMouseState(&mx, &my);
-            int wx, wy, ww, wh;
-            SDL_GetWindowPosition(tb->screen->window, &wx, &wy);
-            SDL_GetWindowSize(tb->screen->window, &ww, &wh);
-            bool over_main = mx >= wx && mx < wx + ww + SC_TOOLBAR_WIDTH
-                          && my >= wy && my < wy + wh;
-            if (!over_main
-                    && !(SDL_GetWindowFlags(tb->screen->window)
-                         & SDL_WINDOW_INPUT_FOCUS)) {
-                edge_hide(tb);
-            }
-            tb->hide_after_ms = 0;
-        }
-    }
+    (void) tb;
 }
 
 bool
@@ -1912,26 +1700,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
                 case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
-                    if (!tb->edge_hidden) {
-                        sc_toolbar_sync(tb);
-                        sc_toolbar_render(tb);
-                    }
-                    break;
-                case SDL_EVENT_WINDOW_FOCUS_GAINED:
-                    tb->hide_after_ms = 0;
-                    if (tb->edge_hidden) {
-                        edge_restore(tb);
-                    }
-                    // Do NOT SDL_RaiseWindow(toolbar) here: RaiseWindow also
-                    // steals keyboard/mouse focus, so a click's BUTTON_UP can
-                    // miss the main window and leave a stuck touch/drag.
-                    break;
-                case SDL_EVENT_WINDOW_FOCUS_LOST:
-                    if (tb->edge_auto_hide && !tb->edge_hidden) {
-                        tb->hide_after_ms =
-                            (uint32_t) SC_TICK_TO_MS(sc_tick_now())
-                            + SC_EDGE_HIDE_DELAY_MS;
-                    }
+                    sc_toolbar_sync(tb);
+                    sc_toolbar_render(tb);
                     break;
                 default:
                     break;

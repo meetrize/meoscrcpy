@@ -15,6 +15,7 @@ sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window);
 // Notify MeoLaunch of the current window title for taskbar chips.
 void
 sc_macos_notify_window_title(const char *title);
+
 #endif
 
 #endif

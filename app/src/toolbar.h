@@ -11,7 +11,7 @@
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 48
-#define SC_TOOLBAR_BTN_COUNT 17
+#define SC_TOOLBAR_BTN_COUNT 16
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 
@@ -32,14 +32,6 @@ struct sc_device_info {
     bool valid;
 };
 
-enum sc_edge_side {
-    SC_EDGE_NONE = 0,
-    SC_EDGE_LEFT,
-    SC_EDGE_RIGHT,
-    SC_EDGE_TOP,
-    SC_EDGE_BOTTOM,
-};
-
 struct sc_toolbar {
     struct sc_screen *screen;
     struct sc_controller *controller;
@@ -49,8 +41,6 @@ struct sc_toolbar {
     bool always_on_top;
     bool privacy_mode;
     bool recording;
-    bool edge_auto_hide;
-    bool edge_hidden;
     bool show_opacity_slider;
     bool show_info_panel;
     bool show_settings_panel;
@@ -85,14 +75,6 @@ struct sc_toolbar {
     SDL_Renderer *info_renderer;
     SDL_Window *settings_window;
     SDL_Renderer *settings_renderer;
-
-    // Edge auto-hide state
-    enum sc_edge_side hide_edge;
-    int saved_x;
-    int saved_y;
-    int saved_w;
-    int saved_h;
-    uint32_t hide_after_ms; // timestamp after which we may hide
 };
 
 struct sc_toolbar_params {
@@ -121,7 +103,7 @@ sc_toolbar_sync(struct sc_toolbar *tb);
 void
 sc_toolbar_render(struct sc_toolbar *tb);
 
-// Periodic update for edge auto-hide (mouse near edge to restore)
+// Periodic toolbar update (kept for future use)
 void
 sc_toolbar_tick(struct sc_toolbar *tb);
 
