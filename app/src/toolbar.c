@@ -23,6 +23,7 @@
 #include "device_msg.h"
 #include "events.h"
 #include "screen.h"
+#include "ui/settings_imgui.h"
 #include "util/env.h"
 #include "util/file.h"
 #include "util/log.h"
@@ -941,8 +942,8 @@ apply_opacity(struct sc_toolbar *tb) {
     }
 }
 
-static void
-apply_window_title(struct sc_toolbar *tb, const char *title) {
+void
+sc_toolbar_apply_window_title(struct sc_toolbar *tb, const char *title) {
     if (!title || !*title || !tb->screen || !tb->screen->window) {
         return;
     }
@@ -952,6 +953,11 @@ apply_window_title(struct sc_toolbar *tb, const char *title) {
 #ifdef __APPLE__
     sc_macos_notify_window_title(tb->custom_title);
 #endif
+}
+
+static void
+apply_window_title(struct sc_toolbar *tb, const char *title) {
+    sc_toolbar_apply_window_title(tb, title);
 }
 
 // Scale a full-color icon (e.g. default.png) to the Dock size.
@@ -1086,6 +1092,11 @@ apply_phone_icon(struct sc_toolbar *tb, int index) {
     tb->selected_phone_icon = index;
     LOGI("Window icon set to: %s", PHONE_ICON_LABELS[index]);
     SDL_DestroySurface(icon);
+}
+
+void
+sc_toolbar_apply_phone_icon(struct sc_toolbar *tb, int index) {
+    apply_phone_icon(tb, index);
 }
 
 static char *
@@ -1232,11 +1243,40 @@ inject_touch_at(struct sc_toolbar *tb, float x_norm, float y_norm, bool down) {
 }
 
 static void
+stop_macro_playback(struct sc_toolbar *tb) {
+    struct sc_macro_playback *pb = &tb->macro_play;
+    if (pb->phase == SC_MACRO_PLAY_IDLE) {
+        return;
+    }
+    // If a finger is currently down, release it to avoid a stuck touch.
+    if (pb->phase == SC_MACRO_PLAY_UP) {
+        inject_touch_at(tb, pb->pending_x, pb->pending_y, false);
+    }
+    pb->phase = SC_MACRO_PLAY_IDLE;
+    pb->button_index = -1;
+    pb->step_index = 0;
+    LOGI("Custom button macro stopped");
+}
+
+static void
 start_custom_button(struct sc_toolbar *tb, int custom_index) {
     if (custom_index < 0
             || (size_t) custom_index >= tb->custom.count) {
         return;
     }
+
+    // Clicking the active button again stops the running macro.
+    if (tb->macro_play.phase != SC_MACRO_PLAY_IDLE
+            && tb->macro_play.button_index == custom_index) {
+        stop_macro_playback(tb);
+        return;
+    }
+
+    // Starting another button cancels the current macro first.
+    if (tb->macro_play.phase != SC_MACRO_PLAY_IDLE) {
+        stop_macro_playback(tb);
+    }
+
     if (!tb->controller) {
         LOGW("Cannot start app: no controller");
         return;
@@ -1257,10 +1297,6 @@ start_custom_button(struct sc_toolbar *tb, int custom_index) {
         free(name);
         return;
     }
-    // ownership transferred on success? Check controller - typically it
-    // destroys the msg after serialize, so name is freed by destroy.
-    // sc_controller_push_msg copies/takes ownership via destroy on queue.
-    // Looking at controller: it queues a copy... need to check.
 
     LOGI("Custom button: starting %s (%s)", btn->label, btn->package);
 
@@ -1394,22 +1430,7 @@ close_info_popup(struct sc_toolbar *tb) {
 static void
 close_settings_popup(struct sc_toolbar *tb) {
     stop_title_editing(tb);
-    // Textures are owned by the settings renderer
-    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
-        if (tb->phone_icon_tex[i]) {
-            SDL_DestroyTexture(tb->phone_icon_tex[i]);
-            tb->phone_icon_tex[i] = NULL;
-        }
-    }
-    if (tb->settings_renderer) {
-        SDL_DestroyRenderer(tb->settings_renderer);
-        tb->settings_renderer = NULL;
-    }
-    if (tb->settings_window) {
-        SDL_DestroyWindow(tb->settings_window);
-        tb->settings_window = NULL;
-    }
-    tb->show_settings_panel = false;
+    sc_settings_imgui_close(tb);
 }
 
 static void
@@ -1766,48 +1787,9 @@ static void
 open_settings_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
-
-    if (tb->settings_window) {
-        SDL_RaiseWindow(tb->settings_window);
-        start_title_editing(tb);
-        render_settings_popup(tb);
-        return;
+    if (!sc_settings_imgui_open(tb)) {
+        LOGW("Could not open settings (ImGui)");
     }
-
-    if (!tb->custom_title[0] && tb->screen && tb->screen->window) {
-        const char *cur = SDL_GetWindowTitle(tb->screen->window);
-        if (cur) {
-            snprintf(tb->custom_title, sizeof(tb->custom_title), "%s", cur);
-        }
-    }
-    snprintf(tb->title_draft, sizeof(tb->title_draft), "%s",
-             tb->custom_title[0] ? tb->custom_title : "");
-
-    int x, y;
-    popup_initial_position(tb, SC_TB_SETTINGS_W, SC_TB_SETTINGS_H, &x, &y);
-
-    tb->settings_window =
-        sc_sdl_create_window("设置", x, y, SC_TB_SETTINGS_W, SC_TB_SETTINGS_H,
-                             popup_window_flags(tb));
-    if (!tb->settings_window) {
-        LOGW("Could not create settings popup: %s", SDL_GetError());
-        return;
-    }
-    tb->settings_renderer = SDL_CreateRenderer(tb->settings_window, NULL);
-    if (!tb->settings_renderer) {
-        LOGW("Could not create settings renderer: %s", SDL_GetError());
-        close_settings_popup(tb);
-        return;
-    }
-
-    // Load phone icon textures for the picker (bound to this renderer)
-    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
-        tb->phone_icon_tex[i] =
-            load_icon_texture(tb->settings_renderer, PHONE_ICON_FILES[i]);
-    }
-
-    tb->show_settings_panel = true;
-    start_title_editing(tb);
 }
 
 static void
@@ -1958,95 +1940,7 @@ settings_icon_rect(int index) {
 
 static void
 render_settings_popup(struct sc_toolbar *tb) {
-    if (!tb->settings_window || !tb->settings_renderer) {
-        return;
-    }
-
-    SDL_Renderer *r = tb->settings_renderer;
-    float scale = SDL_GetWindowPixelDensity(tb->settings_window);
-    if (scale == 0) {
-        scale = 1.0f;
-    }
-    SDL_SetRenderScale(r, scale, scale);
-
-    SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
-    SDL_RenderClear(r);
-    SDL_SetRenderDrawColor(r, 180, 180, 180, 255);
-    SDL_FRect border = {0, 0, SC_TB_SETTINGS_W, SC_TB_SETTINGS_H};
-    SDL_RenderRect(r, &border);
-
-    SDL_Color fg = {40, 40, 40, 255};
-    SDL_Color hint = {120, 120, 120, 255};
-
-    render_text_line(tb, r, "窗口标题（点击输入，回车应用）", 16, 16, hint);
-
-    SDL_FRect field = settings_title_field_rect();
-    // Leave room for apply button on the right visually overlapping - use full width field
-    field.w = SC_TB_SETTINGS_W - 32;
-    SDL_SetRenderDrawColor(r, 245, 245, 245, 255);
-    SDL_RenderFillRect(r, &field);
-    SDL_SetRenderDrawColor(r, tb->title_editing ? 66 : 180,
-                           tb->title_editing ? 133 : 180,
-                           tb->title_editing ? 244 : 180, 255);
-    SDL_RenderRect(r, &field);
-
-    // While editing, hide the placeholder so the blinking caret is obvious
-    if (tb->title_draft[0]) {
-        render_text_line(tb, r, tb->title_draft, field.x + 8, field.y + 6, fg);
-    } else if (!tb->title_editing) {
-        render_text_line(tb, r, "输入标题…", field.x + 8, field.y + 6, hint);
-    }
-
-    // Blinking caret while the title field is focused
-    if (tb->title_editing) {
-        int text_w = 0;
-        int text_h = 0;
-        if (tb->font && tb->title_draft[0]) {
-            TTF_GetStringSize((TTF_Font *) tb->font, tb->title_draft, 0,
-                              &text_w, &text_h);
-            (void) text_h;
-        }
-        uint32_t ms = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
-        if ((ms / SC_CARET_BLINK_MS) % 2 == 0) {
-            float cx = field.x + 8 + (float) text_w + 1;
-            if (cx > field.x + field.w - 6) {
-                cx = field.x + field.w - 6;
-            }
-            float cy = field.y + 5;
-            float ch = field.h - 10;
-            SDL_SetRenderDrawColor(r, 30, 30, 30, 255);
-            SDL_FRect caret = {cx, cy, 2, ch};
-            SDL_RenderFillRect(r, &caret);
-        }
-    }
-
-    render_text_line(tb, r, "窗口图标（不同类型手机）", 16, 88, hint);
-
-    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
-        SDL_FRect ir = settings_icon_rect(i);
-        bool selected = (i == tb->selected_phone_icon);
-        SDL_SetRenderDrawColor(r, selected ? 220 : 245,
-                               selected ? 235 : 245,
-                               selected ? 255 : 245, 255);
-        SDL_RenderFillRect(r, &ir);
-        SDL_SetRenderDrawColor(r, selected ? 66 : 200,
-                               selected ? 133 : 200,
-                               selected ? 244 : 200, 255);
-        SDL_RenderRect(r, &ir);
-
-        if (tb->phone_icon_tex[i]) {
-            SDL_FRect dst = {ir.x + 8, ir.y + 8, ir.w - 16, ir.h - 16};
-            SDL_SetTextureColorMod(tb->phone_icon_tex[i], 40, 40, 40);
-            SDL_RenderTexture(r, tb->phone_icon_tex[i], NULL, &dst);
-        }
-        render_text_line(tb, r, PHONE_ICON_LABELS[i], ir.x, ir.y + ir.h + 2,
-                         hint);
-    }
-
-    render_text_line(tb, r, "提示: 贴边隐藏支持左/右/上边缘，鼠标移到该边滑出",
-                     16, SC_TB_SETTINGS_H - 36, hint);
-
-    SDL_RenderPresent(r);
+    sc_settings_imgui_render(tb);
 }
 
 static void
@@ -2542,10 +2436,12 @@ sc_toolbar_tick(struct sc_toolbar *tb) {
 
     macro_playback_tick(tb, now);
 
-    // Blink caret / refresh editor while recording or filtering
-    if (tb->editor.open && (tb->editor.filter_editing || tb->editor.recording
-            || tb->editor.apps_loading)) {
+    // Refresh ImGui panels (input caret, loading state, etc.)
+    if (tb->editor.open) {
         sc_cb_editor_render(tb);
+    }
+    if (tb->show_settings_panel) {
+        sc_settings_imgui_render(tb);
     }
 }
 
@@ -2583,6 +2479,20 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
 
     if (!tb || !tb->enabled || !tb->window) {
         return false;
+    }
+
+    // Esc stops a running custom-button macro (from any focused window).
+    if (event->type == SDL_EVENT_KEY_DOWN
+            && event->key.key == SDLK_ESCAPE
+            && !event->key.repeat
+            && tb->macro_play.phase != SC_MACRO_PLAY_IDLE) {
+        stop_macro_playback(tb);
+        sc_toolbar_render(tb);
+        return true;
+    }
+
+    if (sc_settings_imgui_handle_event(tb, event)) {
+        return true;
     }
 
     if (sc_cb_editor_handle_event(tb, event)) {

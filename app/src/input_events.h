@@ -479,7 +479,7 @@ static inline enum sc_mouse_button
 sc_mouse_button_from_sdl(uint8_t button) {
     if (button >= SDL_BUTTON_LEFT && button <= SDL_BUTTON_X2) {
         // SC_MOUSE_BUTTON_* constants are initialized from SDL_BUTTON(index)
-        return SDL_BUTTON_MASK(button);
+        return (enum sc_mouse_button) SDL_BUTTON_MASK(button);
     }
 
     return SC_MOUSE_BUTTON_UNKNOWN;
@@ -498,7 +498,7 @@ sc_gamepad_axis_from_sdl(uint8_t axis) {
     if (axis <= SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
         // SC_GAMEPAD_AXIS_* constants are initialized from
         // SDL_GAMEPAD_AXIS_*
-        return axis;
+        return (enum sc_gamepad_axis) axis;
     }
     return SC_GAMEPAD_AXIS_UNKNOWN;
 }
@@ -508,7 +508,7 @@ sc_gamepad_button_from_sdl(uint8_t button) {
     if (button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
         // SC_GAMEPAD_BUTTON_* constants are initialized from
         // SDL_GAMEPAD_BUTTON_*
-        return button;
+        return (enum sc_gamepad_button) button;
     }
     return SC_GAMEPAD_BUTTON_UNKNOWN;
 }

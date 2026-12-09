@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define SC_CUSTOM_BUTTON_MAX 8
 #define SC_CUSTOM_MACRO_STEP_MAX 64
 #define SC_CUSTOM_BUTTON_ID_MAX 16
@@ -82,5 +86,9 @@ sc_custom_button_add_step(struct sc_custom_button *btn, float x_norm,
 
 void
 sc_custom_button_clear_steps(struct sc_custom_button *btn);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

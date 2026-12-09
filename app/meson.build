@@ -12,7 +12,6 @@ src = [
     'src/control_msg.c',
     'src/controller.c',
     'src/custom_buttons.c',
-    'src/custom_button_ui.c',
     'src/decoder.c',
     'src/demuxer.c',
     'src/device_msg.c',
@@ -247,17 +246,32 @@ conf.set('HAVE_USB', usb_support)
 configure_file(configuration: conf, output: 'config.h')
 
 src_dir = include_directories('src')
+imgui_dir = include_directories('third_party/imgui',
+                                'third_party/imgui/backends')
+
+imgui_src = [
+    'third_party/imgui/imgui.cpp',
+    'third_party/imgui/imgui_draw.cpp',
+    'third_party/imgui/imgui_tables.cpp',
+    'third_party/imgui/imgui_widgets.cpp',
+    'third_party/imgui/backends/imgui_impl_sdl3.cpp',
+    'third_party/imgui/backends/imgui_impl_sdlrenderer3.cpp',
+    'src/ui/sc_imgui_host.cpp',
+    'src/ui/settings_imgui.cpp',
+    'src/ui/custom_button_imgui.cpp',
+]
 
 scrcpy_objc_args = []
 if host_machine.system() == 'darwin'
     scrcpy_objc_args += ['-fobjc-arc']
 endif
 
-executable('scrcpy', src,
+executable('scrcpy', src + imgui_src,
            dependencies: dependencies,
-           include_directories: src_dir,
+           include_directories: [src_dir, imgui_dir],
            install: true,
            c_args: [],
+           cpp_args: ['-DIMGUI_DISABLE_OBSOLETE_FUNCTIONS'],
            objc_args: scrcpy_objc_args)
 
 # <https://mesonbuild.com/Builtin-options.html#directories>

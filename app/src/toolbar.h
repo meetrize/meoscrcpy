@@ -108,8 +108,9 @@ struct sc_toolbar {
     SDL_Renderer *opacity_renderer;
     SDL_Window *info_window;
     SDL_Renderer *info_renderer;
-    SDL_Window *settings_window;
-    SDL_Renderer *settings_renderer;
+    SDL_Window *settings_window; // alias of ImGui host window (non-owning)
+    SDL_Renderer *settings_renderer; // alias of ImGui host renderer
+    void *settings_imgui; // opaque sc_settings_imgui*
     SDL_Window *toast_window;
     SDL_Renderer *toast_renderer;
 
@@ -181,5 +182,11 @@ sc_toolbar_load_icon_texture(SDL_Renderer *renderer, const char *relative);
 
 SDL_Texture *
 sc_toolbar_load_icon_file(SDL_Renderer *renderer, const char *path);
+
+void
+sc_toolbar_apply_window_title(struct sc_toolbar *tb, const char *title);
+
+void
+sc_toolbar_apply_phone_icon(struct sc_toolbar *tb, int index);
 
 #endif
