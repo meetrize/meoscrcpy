@@ -16,6 +16,10 @@ sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window);
 void
 sc_macos_notify_window_title(const char *title);
 
+// Outer NSWindow frame in SDL top-left screen coordinates (includes title bar).
+bool
+sc_macos_get_window_frame(SDL_Window *window, int *x, int *y, int *w, int *h);
+
 #endif
 
 #endif

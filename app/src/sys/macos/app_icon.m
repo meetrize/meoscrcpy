@@ -133,6 +133,52 @@ sc_macos_apply_dock_image(NSImage *image, SDL_Window *window) {
 }
 
 bool
+sc_macos_get_window_frame(SDL_Window *window, int *x, int *y, int *w, int *h) {
+    if (!window || !x || !y || !w || !h) {
+        return false;
+    }
+
+    __block bool ok = false;
+    __block int bx = 0, by = 0, bw = 0, bh = 0;
+
+    void (^apply)(void) = ^{
+        SDL_PropertiesID props = SDL_GetWindowProperties(window);
+        NSWindow *nsw = (__bridge NSWindow *) SDL_GetPointerProperty(
+            props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+        if (!nsw) {
+            return;
+        }
+        NSRect frame = [nsw frame];
+        NSScreen *primary = [NSScreen screens].firstObject;
+        if (!primary) {
+            return;
+        }
+        CGFloat primary_h = NSHeight(primary.frame);
+        // Cocoa bottom-left → SDL top-left
+        bx = (int) NSMinX(frame);
+        by = (int) (primary_h - NSMaxY(frame));
+        bw = (int) NSWidth(frame);
+        bh = (int) NSHeight(frame);
+        ok = true;
+    };
+
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), apply);
+    }
+
+    if (!ok) {
+        return false;
+    }
+    *x = bx;
+    *y = by;
+    *w = bw;
+    *h = bh;
+    return true;
+}
+
+bool
 sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window) {
     char *png_path = sc_macos_write_icon_png(surface);
     if (!png_path) {

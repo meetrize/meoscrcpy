@@ -26,7 +26,8 @@
 #endif
 
 enum sc_toolbar_action {
-    SC_TB_SCREENSHOT = 0,
+    SC_TB_COLLAPSE = 0,
+    SC_TB_SCREENSHOT,
     SC_TB_RECORD,
     SC_TB_FULLSCREEN,
     SC_TB_PRIVACY,
@@ -45,6 +46,7 @@ enum sc_toolbar_action {
 };
 
 static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
+    "toolbar/collapse.png",
     "toolbar/screenshot.png",
     "toolbar/record.png",
     "toolbar/fullscreen.png",
@@ -83,7 +85,9 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
     "互联",
 };
 
-#define SC_TB_ICON_SIZE 20
+#define SC_TB_ICON_SIZE 18
+#define SC_TB_SLOT 26
+#define SC_TB_PAD_Y 4
 #define SC_TB_OPACITY_W 168
 #define SC_TB_OPACITY_H 28
 #define SC_TB_INFO_W 300
@@ -92,6 +96,16 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 #define SC_TB_SETTINGS_H 420
 #define SC_APP_ICON_SIZE 256
 #define SC_CARET_BLINK_MS 530
+
+static int
+toolbar_visible_count(const struct sc_toolbar *tb) {
+    return tb->collapsed ? 1 : SC_TOOLBAR_BTN_COUNT;
+}
+
+static int
+toolbar_fixed_height(const struct sc_toolbar *tb) {
+    return SC_TB_PAD_Y * 2 + toolbar_visible_count(tb) * SC_TB_SLOT;
+}
 
 static char *resolve_icon_path(const char *relative);
 static void close_opacity_popup(struct sc_toolbar *tb);
@@ -806,30 +820,24 @@ load_icon_texture(SDL_Renderer *renderer, const char *relative) {
 }
 
 static void
-get_button_rect(int window_h, int index, SDL_FRect *rect) {
-    float top = 8.0f;
-    float bottom_reserved = 8.0f;
-    float available = window_h - top - bottom_reserved;
-    float step = available / SC_TOOLBAR_BTN_COUNT;
-    float size = SC_TB_ICON_SIZE + 8;
-    if (size > step - 2) {
-        size = step - 2;
+get_button_rect(int index, SDL_FRect *rect) {
+    float size = (float) SC_TB_ICON_SIZE + 6.0f;
+    if (size > (float) SC_TB_SLOT - 2.0f) {
+        size = (float) SC_TB_SLOT - 2.0f;
     }
-    if (size < 18) {
-        size = 18;
-    }
-
     rect->w = size;
     rect->h = size;
     rect->x = (SC_TOOLBAR_WIDTH - size) / 2.0f;
-    rect->y = top + index * step + (step - size) / 2.0f;
+    rect->y = (float) SC_TB_PAD_Y + (float) index * (float) SC_TB_SLOT
+            + ((float) SC_TB_SLOT - size) / 2.0f;
 }
 
 static int
-hit_test_button(int window_h, float x, float y) {
-    for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
+hit_test_button(const struct sc_toolbar *tb, float x, float y) {
+    int count = toolbar_visible_count(tb);
+    for (int i = 0; i < count; ++i) {
         SDL_FRect r;
-        get_button_rect(window_h, i, &r);
+        get_button_rect(i, &r);
         // Expand hit area slightly
         if (x >= 0 && x < SC_TOOLBAR_WIDTH
                 && y >= r.y - 2 && y < r.y + r.h + 2) {
@@ -937,7 +945,7 @@ opacity_slider_position(struct sc_toolbar *tb, int *out_x, int *out_y) {
         SDL_GetWindowPosition(tb->window, &x, &y);
         SDL_GetWindowSize(tb->window, &tw, &th);
         SDL_FRect btn;
-        get_button_rect(th, SC_TB_OPACITY, &btn);
+        get_button_rect(SC_TB_OPACITY, &btn);
         x = x + tw + 8;
         y = y + (int) btn.y + (int) ((btn.h - SC_TB_OPACITY_H) / 2);
     } else {
@@ -1326,6 +1334,17 @@ render_settings_popup(struct sc_toolbar *tb) {
 static void
 activate_button(struct sc_toolbar *tb, int index) {
     switch ((enum sc_toolbar_action) index) {
+        case SC_TB_COLLAPSE:
+            tb->collapsed = !tb->collapsed;
+            tb->hover_index = -1;
+            tb->pressed_index = -1;
+            if (tb->collapsed) {
+                close_opacity_popup(tb);
+                close_info_popup(tb);
+                close_settings_popup(tb);
+            }
+            LOGI("Toolbar %s", tb->collapsed ? "collapsed" : "expanded");
+            break;
         case SC_TB_SCREENSHOT:
             action_screenshot(tb);
             break;
@@ -1459,7 +1478,7 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
         flags |= SDL_WINDOW_ALWAYS_ON_TOP;
     }
     tb->window = sc_sdl_create_window("scrcpy-toolbar", 0, 0, SC_TOOLBAR_WIDTH,
-                                      400, flags);
+                                      toolbar_fixed_height(tb), flags);
     if (!tb->window) {
         LOGE("Could not create toolbar window: %s", SDL_GetError());
         return false;
@@ -1569,11 +1588,30 @@ sc_toolbar_sync(struct sc_toolbar *tb) {
     SDL_GetWindowPosition(tb->screen->window, &mx, &my);
     SDL_GetWindowSize(tb->screen->window, &mw, &mh);
 
-    // Stick to the right edge of the main window
+    // Fixed compact size, flush with the main window's top + right outer edge
+    int tw = SC_TOOLBAR_WIDTH;
+    int th = toolbar_fixed_height(tb);
     int tx = mx + mw;
     int ty = my;
-    int tw = SC_TOOLBAR_WIDTH;
-    int th = mh;
+#ifdef __APPLE__
+    // Use the real NSWindow frame so we align with the title-bar top, not
+    // just the SDL client area.
+    int fx, fy, fw, fh;
+    if (sc_macos_get_window_frame(tb->screen->window, &fx, &fy, &fw, &fh)) {
+        tx = fx + fw;
+        ty = fy;
+    }
+#else
+    int border_top = 0, border_left = 0, border_bottom = 0, border_right = 0;
+    if (SDL_GetWindowBordersSize(tb->screen->window, &border_top, &border_left,
+                                 &border_bottom, &border_right)) {
+        tx = mx + mw + border_right;
+        ty = my - border_top;
+    }
+    (void) border_left;
+    (void) border_bottom;
+#endif
+    (void) mh;
 
     SDL_SetWindowSize(tb->window, tw, th);
     SDL_SetWindowPosition(tb->window, tx, ty);
@@ -1583,7 +1621,7 @@ sc_toolbar_sync(struct sc_toolbar *tb) {
     }
 
     // Keep the thin opacity slider docked beside the toolbar button
-    if (tb->opacity_window) {
+    if (tb->opacity_window && !tb->collapsed) {
         int ox, oy;
         opacity_slider_position(tb, &ox, &oy);
         SDL_SetWindowPosition(tb->opacity_window, ox, oy);
@@ -1616,11 +1654,13 @@ sc_toolbar_render(struct sc_toolbar *tb) {
     SDL_SetRenderDrawColor(tb->renderer, 210, 210, 210, 255);
     SDL_RenderLine(tb->renderer, 0, 0, 0, (float) th);
 
-    for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
+    int visible = toolbar_visible_count(tb);
+    for (int i = 0; i < visible; ++i) {
         SDL_FRect btn;
-        get_button_rect(th, i, &btn);
+        get_button_rect(i, &btn);
 
-        bool active = (i == SC_TB_RECORD && tb->recording)
+        bool active = (i == SC_TB_COLLAPSE && tb->collapsed)
+                   || (i == SC_TB_RECORD && tb->recording)
                    || (i == SC_TB_PRIVACY && tb->privacy_mode)
                    || (i == SC_TB_PIN && tb->always_on_top)
                    || (i == SC_TB_OPACITY && tb->show_opacity_slider)
@@ -1652,13 +1692,24 @@ sc_toolbar_render(struct sc_toolbar *tb) {
             } else {
                 SDL_SetTextureColorMod(tb->icons[i], 66, 66, 66);
             }
-            SDL_RenderTexture(tb->renderer, tb->icons[i], NULL, &dst);
+            // Collapse icon faces left when expanded; flip when collapsed
+            if (i == SC_TB_COLLAPSE && tb->collapsed) {
+                SDL_RenderTextureRotated(tb->renderer, tb->icons[i], NULL,
+                                         &dst, 180.0, NULL, SDL_FLIP_NONE);
+            } else {
+                SDL_RenderTexture(tb->renderer, tb->icons[i], NULL, &dst);
+            }
         }
 
-        if (i == SC_TB_POWER) {
-            float y = btn.y + btn.h + 4;
+        if (!tb->collapsed && i == SC_TB_COLLAPSE) {
+            float y = btn.y + btn.h + 3;
             SDL_SetRenderDrawColor(tb->renderer, 200, 200, 200, 255);
-            SDL_RenderLine(tb->renderer, 10, y, SC_TOOLBAR_WIDTH - 10, y);
+            SDL_RenderLine(tb->renderer, 8, y, SC_TOOLBAR_WIDTH - 8, y);
+        }
+        if (!tb->collapsed && i == SC_TB_POWER) {
+            float y = btn.y + btn.h + 3;
+            SDL_SetRenderDrawColor(tb->renderer, 200, 200, 200, 255);
+            SDL_RenderLine(tb->renderer, 8, y, SC_TOOLBAR_WIDTH - 8, y);
         }
     }
 
@@ -1801,12 +1852,9 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 return wid == opacity_id || wid == info_id
                     || wid == settings_id;
             }
-            int tw, th;
-            SDL_GetWindowSize(tb->window, &tw, &th);
-            (void) tw;
             int prev = tb->hover_index;
             tb->hover_index =
-                hit_test_button(th, event->motion.x, event->motion.y);
+                hit_test_button(tb, event->motion.x, event->motion.y);
             if (prev != tb->hover_index) {
                 sc_toolbar_render(tb);
             }
@@ -1868,11 +1916,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 // Independent popups stay open until closed explicitly
                 return false;
             }
-            int tw, th;
-            SDL_GetWindowSize(tb->window, &tw, &th);
-            (void) tw;
             tb->pressed_index =
-                hit_test_button(th, event->button.x, event->button.y);
+                hit_test_button(tb, event->button.x, event->button.y);
             sc_toolbar_render(tb);
             return true;
         }
@@ -1901,10 +1946,7 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             }
             int pressed = tb->pressed_index;
             tb->pressed_index = -1;
-            int tw, th;
-            SDL_GetWindowSize(tb->window, &tw, &th);
-            (void) tw;
-            int idx = hit_test_button(th, event->button.x, event->button.y);
+            int idx = hit_test_button(tb, event->button.x, event->button.y);
             if (pressed >= 0 && idx == pressed) {
                 activate_button(tb, idx);
             } else {

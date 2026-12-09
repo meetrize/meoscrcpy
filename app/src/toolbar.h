@@ -10,8 +10,8 @@
 #include "controller.h"
 #include "util/process.h"
 
-#define SC_TOOLBAR_WIDTH 48
-#define SC_TOOLBAR_BTN_COUNT 16
+#define SC_TOOLBAR_WIDTH 40
+#define SC_TOOLBAR_BTN_COUNT 17
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 
@@ -41,6 +41,7 @@ struct sc_toolbar {
     bool always_on_top;
     bool privacy_mode;
     bool recording;
+    bool collapsed; // only the fold button remains visible
     bool show_opacity_slider;
     bool show_info_panel;
     bool show_settings_panel;
