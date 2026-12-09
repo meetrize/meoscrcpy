@@ -36,6 +36,7 @@ src = [
     'src/sdl_hints.c',
     'src/server.c',
     'src/texture.c',
+    'src/toolbar.c',
     'src/version.c',
     'src/video_regulator.c',
     'src/hid/hid_gamepad.c',
@@ -148,6 +149,7 @@ dependencies = [
     dependency('libavutil', version: '>= 58.2', static: static),
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
+    dependency('sdl3-ttf', version: '>= 3.2.0', static: static),
 ]
 
 if v4l2_support
@@ -249,6 +251,9 @@ install_data('data/scrcpy.png',
              install_dir: datadir / 'icons/hicolor/256x256/apps')
 install_data('data/disconnected.png',
              install_dir: datadir / 'icons/hicolor/256x256/apps')
+install_subdir('data/toolbar',
+               install_dir: datadir / 'scrcpy',
+               exclude_files: ['LICENSE.txt'])
 install_data('data/zsh-completion/_scrcpy',
              install_dir: datadir / 'zsh/site-functions')
 install_data('data/bash-completion/scrcpy',

@@ -19,6 +19,7 @@
 #include "mouse_capture.h"
 #include "options.h"
 #include "texture.h"
+#include "toolbar.h"
 #include "trait/key_processor.h"
 #include "trait/frame_sink.h"
 #include "trait/mouse_processor.h"
@@ -111,6 +112,8 @@ struct sc_screen {
         sc_tick time; // 0 means none
         struct sc_size size;
     } resize_tracker;
+
+    struct sc_toolbar toolbar;
 };
 
 struct sc_screen_params {
@@ -150,6 +153,9 @@ struct sc_screen_params {
 
     bool fullscreen;
     bool start_fps_counter;
+
+    const char *serial;
+    bool toolbar;
 };
 
 // initialize screen, create window, renderer and texture (window is hidden)
@@ -179,6 +185,10 @@ sc_screen_hide_window(struct sc_screen *screen);
 // toggle the fullscreen mode
 void
 sc_screen_toggle_fullscreen(struct sc_screen *screen);
+
+// request a redraw of the current frame/UI
+void
+sc_screen_request_render(struct sc_screen *screen);
 
 // resize window to optimal size (remove black borders)
 void

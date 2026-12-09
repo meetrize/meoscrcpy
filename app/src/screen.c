@@ -341,6 +341,7 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
 
 end:
     sc_sdl_render_present(renderer);
+    sc_toolbar_render(&screen->toolbar);
 }
 
 static void
@@ -691,6 +692,8 @@ sc_screen_init(struct sc_screen *screen,
         goto error_destroy_texture;
     }
 
+    // Toolbar is initialized after the input manager below. On failure after
+    // frame allocation, free the frame explicitly.
     struct sc_input_manager_params im_params = {
         .controller = params->controller,
         .fp = params->fp,
@@ -706,6 +709,17 @@ sc_screen_init(struct sc_screen *screen,
     };
 
     sc_input_manager_init(&screen->im, &im_params);
+
+    struct sc_toolbar_params tb_params = {
+        .screen = screen,
+        .controller = params->controller,
+        .serial = params->serial,
+        .always_on_top = params->always_on_top,
+        .enabled = params->toolbar && params->video,
+    };
+    if (!sc_toolbar_init(&screen->toolbar, &tb_params)) {
+        goto error_destroy_frame;
+    }
 
     // Initialize even if not used for simplicity
     sc_mouse_capture_init(&screen->mc, screen->window, params->shortcut_mods);
@@ -748,6 +762,8 @@ sc_screen_init(struct sc_screen *screen,
 
     return true;
 
+error_destroy_frame:
+    av_frame_free(&screen->frame);
 error_destroy_texture:
     sc_texture_destroy(&screen->tex);
 error_destroy_renderer:
@@ -808,11 +824,16 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
     screen->window_shown = true;
     sc_sdl_show_window(screen->window);
     sc_screen_update_content_rect(screen);
+    sc_toolbar_sync(&screen->toolbar);
+    sc_toolbar_render(&screen->toolbar);
 }
 
 void
 sc_screen_hide_window(struct sc_screen *screen) {
     sc_sdl_hide_window(screen->window);
+    if (screen->toolbar.window) {
+        sc_sdl_hide_window(screen->toolbar.window);
+    }
     screen->window_shown = false;
 }
 
@@ -844,6 +865,7 @@ sc_screen_destroy(struct sc_screen *screen) {
     if (screen->disconnect_started) {
         sc_disconnect_destroy(&screen->disconnect);
     }
+    sc_toolbar_destroy(&screen->toolbar);
     sc_texture_destroy(&screen->tex);
     av_frame_free(&screen->frame);
 #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
@@ -1069,6 +1091,13 @@ sc_screen_toggle_fullscreen(struct sc_screen *screen) {
 }
 
 void
+sc_screen_request_render(struct sc_screen *screen) {
+    if (screen->window_shown) {
+        sc_screen_render(screen, false);
+    }
+}
+
+void
 sc_screen_resize_to_fit(struct sc_screen *screen) {
     assert(screen->video);
 
@@ -1249,6 +1278,10 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             }
 
             return;
+    }
+
+    if (sc_toolbar_handle_event(&screen->toolbar, event)) {
+        return;
     }
 
     if (sc_screen_is_relative_mode(screen)
