@@ -11,6 +11,8 @@ src = [
     'src/compat.c',
     'src/control_msg.c',
     'src/controller.c',
+    'src/custom_buttons.c',
+    'src/custom_button_ui.c',
     'src/decoder.c',
     'src/demuxer.c',
     'src/device_msg.c',

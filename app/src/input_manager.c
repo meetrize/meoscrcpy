@@ -953,6 +953,18 @@ sc_input_manager_process_mouse_button(struct sc_input_manager *im,
     assert(im->mp->ops->process_mouse_click);
     im->mp->ops->process_mouse_click(im->mp, &evt);
 
+    // Record click macros for custom toolbar buttons (on release)
+    if (!down && button == SC_MOUSE_BUTTON_LEFT && im->screen
+            && sc_cb_editor_is_recording(&im->screen->toolbar)) {
+        struct sc_size fs = im->screen->frame_size;
+        if (fs.width && fs.height) {
+            float x_norm = (float) evt.position.point.x / (float) fs.width;
+            float y_norm = (float) evt.position.point.y / (float) fs.height;
+            sc_cb_editor_on_click_recorded(&im->screen->toolbar, x_norm,
+                                           y_norm);
+        }
+    }
+
     if (im->mp->relative_mode) {
         assert(!im->vfinger_down); // vfinger must not be used in relative mode
         // No pinch-to-zoom simulation

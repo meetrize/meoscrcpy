@@ -83,6 +83,31 @@ static void test_deserialize_uhid_output(void) {
     sc_device_msg_destroy(&msg);
 }
 
+static void test_deserialize_app_list(void) {
+    // payload: count=1, flags=1(system), pkg="ab", name="CD"
+    const uint8_t input[] = {
+        DEVICE_MSG_TYPE_APP_LIST,
+        0x00, 0x00, 0x00, 0x09, // payload length = 9
+        0x00, 0x01, // count
+        0x01, // flags = system
+        0x02, 'a', 'b', // package
+        0x00, 0x02, 'C', 'D', // name
+    };
+
+    struct sc_device_msg msg;
+    ssize_t r = sc_device_msg_deserialize(input, sizeof(input), &msg);
+    assert(r == 14);
+
+    assert(msg.type == DEVICE_MSG_TYPE_APP_LIST);
+    assert(msg.app_list.count == 1);
+    assert(msg.app_list.apps);
+    assert(msg.app_list.apps[0].system);
+    assert(!strcmp(msg.app_list.apps[0].package, "ab"));
+    assert(!strcmp(msg.app_list.apps[0].name, "CD"));
+
+    sc_device_msg_destroy(&msg);
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -91,5 +116,6 @@ int main(int argc, char *argv[]) {
     test_deserialize_clipboard_big();
     test_deserialize_ack_set_clipboard();
     test_deserialize_uhid_output();
+    test_deserialize_app_list();
     return 0;
 }

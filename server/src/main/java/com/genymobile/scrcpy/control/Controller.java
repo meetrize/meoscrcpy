@@ -410,6 +410,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 case ControlMessage.TYPE_START_APP:
                     startAppAsync(msg.getText());
                     return true;
+                case ControlMessage.TYPE_GET_APPS:
+                    getAppsAsync();
+                    return true;
                 case ControlMessage.TYPE_RESIZE_DISPLAY:
                     resizeDisplay(msg.getWidth(), msg.getHeight());
                     return true;
@@ -769,6 +772,19 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
         // Listing and selecting the app may take a lot of time
         startAppExecutor.submit(() -> startApp(name));
+    }
+
+    private void getAppsAsync() {
+        if (startAppExecutor == null) {
+            startAppExecutor = Executors.newSingleThreadExecutor();
+        }
+
+        startAppExecutor.submit(() -> {
+            Ln.i("Listing Android apps...");
+            List<DeviceApp> apps = Device.listApps();
+            Ln.i("Sending " + apps.size() + " apps to client");
+            sender.send(DeviceMessage.createAppList(apps));
+        });
     }
 
     private void startApp(String name) {

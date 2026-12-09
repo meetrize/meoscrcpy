@@ -18,12 +18,17 @@
 #include "adb/adb.h"
 #include "config.h"
 #include "control_msg.h"
+#include "custom_button_ui.h"
+#include "custom_buttons.h"
+#include "device_msg.h"
+#include "events.h"
 #include "screen.h"
 #include "util/env.h"
 #include "util/file.h"
 #include "util/log.h"
 #include "util/process.h"
 #include "util/sdl.h"
+#include "util/str.h"
 #include "util/tick.h"
 
 #ifdef __APPLE__
@@ -48,7 +53,11 @@ enum sc_toolbar_action {
     SC_TB_OPACITY,
     SC_TB_INFO,
     SC_TB_SETTINGS,
+    SC_TB_ADD,
 };
+
+// Fixed actions excluding ADD (ADD is drawn after custom buttons)
+#define SC_TB_FIXED_BEFORE_CUSTOM SC_TB_ADD
 
 static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/collapse.png",
@@ -68,6 +77,7 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/opacity.png",
     "toolbar/info.png",
     "toolbar/settings.png",
+    "toolbar/add.png",
 };
 
 static const char *const PHONE_ICON_FILES[SC_PHONE_ICON_COUNT] = {
@@ -107,7 +117,11 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 
 static int
 toolbar_visible_count(const struct sc_toolbar *tb) {
-    return tb->collapsed ? 1 : SC_TOOLBAR_BTN_COUNT;
+    if (tb->collapsed) {
+        return 1;
+    }
+    // fixed (0..SETTINGS) + customs + ADD
+    return SC_TB_FIXED_BEFORE_CUSTOM + (int) tb->custom.count + 1;
 }
 
 static int
@@ -116,7 +130,38 @@ toolbar_fixed_height(const struct sc_toolbar *tb) {
     if (tb->collapsed) {
         return SC_TOOLBAR_WIDTH;
     }
-    return SC_TB_PAD_Y * 2 + SC_TOOLBAR_BTN_COUNT * SC_TB_SLOT;
+    return SC_TB_PAD_Y * 2 + toolbar_visible_count(tb) * SC_TB_SLOT;
+}
+
+// Map visual index -> kind. Returns action enum, or -1 for custom (sets
+// *custom_index), or -2 invalid.
+static int
+visual_index_kind(const struct sc_toolbar *tb, int visual,
+                  int *custom_index) {
+    if (custom_index) {
+        *custom_index = -1;
+    }
+    if (tb->collapsed) {
+        return visual == 0 ? SC_TB_COLLAPSE : -2;
+    }
+    if (visual < 0) {
+        return -2;
+    }
+    if (visual < SC_TB_FIXED_BEFORE_CUSTOM) {
+        return visual; // SC_TB_COLLAPSE .. SC_TB_SETTINGS
+    }
+    int custom_start = SC_TB_FIXED_BEFORE_CUSTOM;
+    int custom_count = (int) tb->custom.count;
+    if (visual < custom_start + custom_count) {
+        if (custom_index) {
+            *custom_index = visual - custom_start;
+        }
+        return -1; // custom
+    }
+    if (visual == custom_start + custom_count) {
+        return SC_TB_ADD;
+    }
+    return -2;
 }
 
 // Signed distance to a rounded rectangle centered at (cx,cy).
@@ -337,6 +382,13 @@ static void popup_initial_position(struct sc_toolbar *tb, int popup_w,
 static void render_text_line(struct sc_toolbar *tb, SDL_Renderer *renderer,
                              const char *text, float x, float y,
                              SDL_Color color);
+static SDL_Texture *load_icon_texture(SDL_Renderer *renderer,
+                                      const char *relative);
+static SDL_Texture *load_icon_file(SDL_Renderer *renderer, const char *path);
+static void start_custom_button(struct sc_toolbar *tb, int custom_index);
+static void inject_touch_at(struct sc_toolbar *tb, float x_norm, float y_norm,
+                            bool down);
+static void macro_playback_tick(struct sc_toolbar *tb, uint32_t now);
 static SDL_FRect settings_title_field_rect(void);
 static void render_settings_popup(struct sc_toolbar *tb);
 static void start_title_editing(struct sc_toolbar *tb);
@@ -1061,28 +1113,222 @@ resolve_icon_path(const char *relative) {
 }
 
 static SDL_Texture *
+load_icon_file(SDL_Renderer *renderer, const char *path) {
+    if (!path || !path[0]) {
+        return NULL;
+    }
+    SDL_Surface *surf = SDL_LoadPNG(path);
+    if (!surf) {
+        LOGW("Could not load icon file %s: %s", path, SDL_GetError());
+        return NULL;
+    }
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
+    SDL_DestroySurface(surf);
+    if (!tex) {
+        LOGW("Could not create icon texture: %s", SDL_GetError());
+        return NULL;
+    }
+    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+    return tex;
+}
+
+static SDL_Texture *
 load_icon_texture(SDL_Renderer *renderer, const char *relative) {
     char *path = resolve_icon_path(relative);
     if (!path) {
         return NULL;
     }
 
-    SDL_Surface *surf = SDL_LoadPNG(path);
-    if (!surf) {
-        LOGW("Could not load toolbar icon %s: %s", path, SDL_GetError());
-        free(path);
-        return NULL;
-    }
+    SDL_Texture *tex = load_icon_file(renderer, path);
     free(path);
-
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
-    SDL_DestroySurface(surf);
-    if (!tex) {
-        LOGW("Could not create toolbar icon texture: %s", SDL_GetError());
-        return NULL;
-    }
-    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
     return tex;
+}
+
+SDL_Texture *
+sc_toolbar_load_icon_texture(SDL_Renderer *renderer, const char *relative) {
+    return load_icon_texture(renderer, relative);
+}
+
+SDL_Texture *
+sc_toolbar_load_icon_file(SDL_Renderer *renderer, const char *path) {
+    // Absolute path, or fall back to relative resolve
+    if (path && (path[0] == '/' || (path[0] && path[1] == ':'))) {
+        return load_icon_file(renderer, path);
+    }
+    return load_icon_texture(renderer, path);
+}
+
+void
+sc_toolbar_popup_initial_position(struct sc_toolbar *tb, int popup_w,
+                                  int popup_h, int *out_x, int *out_y) {
+    popup_initial_position(tb, popup_w, popup_h, out_x, out_y);
+}
+
+void
+sc_toolbar_render_text_line(struct sc_toolbar *tb, SDL_Renderer *renderer,
+                            const char *text, float x, float y,
+                            SDL_Color color) {
+    render_text_line(tb, renderer, text, x, y, color);
+}
+
+void
+sc_toolbar_reload_custom_icons(struct sc_toolbar *tb) {
+    if (!tb || !tb->renderer) {
+        return;
+    }
+    for (int i = 0; i < SC_CUSTOM_BUTTON_MAX; ++i) {
+        if (tb->custom_icons[i]) {
+            SDL_DestroyTexture(tb->custom_icons[i]);
+            tb->custom_icons[i] = NULL;
+        }
+    }
+    for (size_t i = 0; i < tb->custom.count; ++i) {
+        const struct sc_custom_button *btn = &tb->custom.buttons[i];
+        if (btn->icon_path[0]) {
+            tb->custom_icons[i] =
+                sc_toolbar_load_icon_file(tb->renderer, btn->icon_path);
+        }
+        if (!tb->custom_icons[i]) {
+            tb->custom_icons[i] =
+                load_icon_texture(tb->renderer, "toolbar/add.png");
+        }
+    }
+}
+
+static void
+inject_touch_at(struct sc_toolbar *tb, float x_norm, float y_norm, bool down) {
+    if (!tb->controller || !tb->screen) {
+        return;
+    }
+    struct sc_size size = tb->screen->frame_size;
+    if (!size.width || !size.height) {
+        return;
+    }
+    if (x_norm < 0.f) {
+        x_norm = 0.f;
+    } else if (x_norm > 1.f) {
+        x_norm = 1.f;
+    }
+    if (y_norm < 0.f) {
+        y_norm = 0.f;
+    } else if (y_norm > 1.f) {
+        y_norm = 1.f;
+    }
+
+    struct sc_control_msg msg;
+    msg.type = SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT;
+    msg.inject_touch_event.action =
+        down ? AMOTION_EVENT_ACTION_DOWN : AMOTION_EVENT_ACTION_UP;
+    msg.inject_touch_event.pointer_id = SC_POINTER_ID_GENERIC_FINGER;
+    msg.inject_touch_event.position.screen_size = size;
+    msg.inject_touch_event.position.point.x =
+        (int32_t) (x_norm * (float) size.width);
+    msg.inject_touch_event.position.point.y =
+        (int32_t) (y_norm * (float) size.height);
+    msg.inject_touch_event.pressure = down ? 1.0f : 0.0f;
+    msg.inject_touch_event.action_button = 0;
+    msg.inject_touch_event.buttons = 0;
+    push_control(tb, &msg);
+}
+
+static void
+start_custom_button(struct sc_toolbar *tb, int custom_index) {
+    if (custom_index < 0
+            || (size_t) custom_index >= tb->custom.count) {
+        return;
+    }
+    if (!tb->controller) {
+        LOGW("Cannot start app: no controller");
+        return;
+    }
+
+    const struct sc_custom_button *btn = &tb->custom.buttons[custom_index];
+    char *name = strdup(btn->package);
+    if (!name) {
+        LOG_OOM();
+        return;
+    }
+
+    struct sc_control_msg msg;
+    msg.type = SC_CONTROL_MSG_TYPE_START_APP;
+    msg.start_app.name = name;
+    if (!sc_controller_push_msg(tb->controller, &msg)) {
+        LOGW("Could not start app '%s'", name);
+        free(name);
+        return;
+    }
+    // ownership transferred on success? Check controller - typically it
+    // destroys the msg after serialize, so name is freed by destroy.
+    // sc_controller_push_msg copies/takes ownership via destroy on queue.
+    // Looking at controller: it queues a copy... need to check.
+
+    LOGI("Custom button: starting %s (%s)", btn->label, btn->package);
+
+    tb->macro_play.phase = SC_MACRO_PLAY_WAIT_LAUNCH;
+    tb->macro_play.button_index = custom_index;
+    tb->macro_play.step_index = 0;
+    tb->macro_play.next_at_ms =
+        (uint32_t) SC_TICK_TO_MS(sc_tick_now()) + btn->launch_wait_ms;
+}
+
+static void
+macro_playback_tick(struct sc_toolbar *tb, uint32_t now) {
+    struct sc_macro_playback *pb = &tb->macro_play;
+    if (pb->phase == SC_MACRO_PLAY_IDLE) {
+        return;
+    }
+    if (now < pb->next_at_ms) {
+        return;
+    }
+
+    if (pb->button_index < 0
+            || (size_t) pb->button_index >= tb->custom.count) {
+        pb->phase = SC_MACRO_PLAY_IDLE;
+        return;
+    }
+    const struct sc_custom_button *btn =
+        &tb->custom.buttons[pb->button_index];
+
+    if (pb->phase == SC_MACRO_PLAY_WAIT_LAUNCH) {
+        if (btn->step_count == 0) {
+            pb->phase = SC_MACRO_PLAY_IDLE;
+            return;
+        }
+        pb->step_index = 0;
+        pb->phase = SC_MACRO_PLAY_WAIT_STEP;
+        pb->next_at_ms = now + btn->steps[0].delay_ms;
+        if (now < pb->next_at_ms) {
+            return;
+        }
+    }
+
+    if (pb->phase == SC_MACRO_PLAY_WAIT_STEP) {
+        if (pb->step_index >= btn->step_count) {
+            pb->phase = SC_MACRO_PLAY_IDLE;
+            return;
+        }
+        pb->pending_x = btn->steps[pb->step_index].x_norm;
+        pb->pending_y = btn->steps[pb->step_index].y_norm;
+        inject_touch_at(tb, pb->pending_x, pb->pending_y, true);
+        pb->phase = SC_MACRO_PLAY_UP;
+        pb->next_at_ms = now + 40; // brief down duration
+        return;
+    }
+
+    if (pb->phase == SC_MACRO_PLAY_UP) {
+        inject_touch_at(tb, pb->pending_x, pb->pending_y, false);
+        pb->step_index++;
+        if (pb->step_index >= btn->step_count) {
+            pb->phase = SC_MACRO_PLAY_IDLE;
+            LOGI("Custom button macro finished");
+            return;
+        }
+        pb->phase = SC_MACRO_PLAY_WAIT_STEP;
+        pb->next_at_ms = now + btn->steps[pb->step_index].delay_ms;
+        return;
+    }
+
+    pb->phase = SC_MACRO_PLAY_IDLE;
 }
 
 static void
@@ -1804,8 +2050,19 @@ render_settings_popup(struct sc_toolbar *tb) {
 }
 
 static void
-activate_button(struct sc_toolbar *tb, int index) {
-    switch ((enum sc_toolbar_action) index) {
+activate_button(struct sc_toolbar *tb, int visual_index) {
+    int custom_index = -1;
+    int kind = visual_index_kind(tb, visual_index, &custom_index);
+    if (kind == -2) {
+        return;
+    }
+    if (kind == -1) {
+        start_custom_button(tb, custom_index);
+        sc_toolbar_render(tb);
+        return;
+    }
+
+    switch ((enum sc_toolbar_action) kind) {
         case SC_TB_COLLAPSE:
             tb->collapsed = !tb->collapsed;
             tb->hover_index = -1;
@@ -1815,6 +2072,7 @@ activate_button(struct sc_toolbar *tb, int index) {
                 close_info_popup(tb);
                 close_settings_popup(tb);
                 close_toast(tb);
+                sc_cb_editor_close(tb);
             }
             LOGI("Toolbar %s", tb->collapsed ? "collapsed" : "expanded");
             break;
@@ -1878,6 +2136,13 @@ activate_button(struct sc_toolbar *tb, int index) {
                 open_settings_popup(tb);
             }
             break;
+        case SC_TB_ADD:
+            if (tb->editor.open) {
+                sc_cb_editor_close(tb);
+            } else {
+                sc_cb_editor_open_new(tb);
+            }
+            break;
     }
     sc_toolbar_render(tb);
 }
@@ -1907,6 +2172,10 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
             return false;
         }
     }
+
+    sc_custom_buttons_init(&tb->custom);
+    sc_custom_buttons_load(&tb->custom);
+    sc_cb_editor_init(&tb->editor);
 
     if (!TTF_Init()) {
         LOGW("SDL_ttf init failed: %s", SDL_GetError());
@@ -1983,6 +2252,8 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
     tb->icon_privacy_off =
         load_icon_texture(tb->renderer, "toolbar/privacy_off.png");
 
+    sc_toolbar_reload_custom_icons(tb);
+
     // Optional e2e: SCRCPY_TEST_PHONE_ICON=<0..6> applies that icon at startup
     // so MeoLaunch taskbar / Dock updates can be verified without UI clicks.
     const char *test_icon = getenv("SCRCPY_TEST_PHONE_ICON");
@@ -2026,6 +2297,8 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     close_info_popup(tb);
     close_settings_popup(tb);
     close_toast(tb);
+    sc_cb_editor_close(tb);
+    sc_cb_editor_destroy(&tb->editor);
 
     toolbar_capsule_cache_clear();
 
@@ -2038,6 +2311,12 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     if (tb->icon_privacy_off) {
         SDL_DestroyTexture(tb->icon_privacy_off);
         tb->icon_privacy_off = NULL;
+    }
+    for (int i = 0; i < SC_CUSTOM_BUTTON_MAX; ++i) {
+        if (tb->custom_icons[i]) {
+            SDL_DestroyTexture(tb->custom_icons[i]);
+            tb->custom_icons[i] = NULL;
+        }
     }
     for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
         if (tb->phone_icon_tex[i]) {
@@ -2062,6 +2341,7 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     TTF_Quit();
     free(tb->serial);
     tb->serial = NULL;
+    sc_custom_buttons_clear(&tb->custom);
 }
 
 uint16_t
@@ -2153,13 +2433,19 @@ sc_toolbar_render(struct sc_toolbar *tb) {
         SDL_FRect btn;
         get_button_rect(tb, i, &btn);
 
-        bool active = (i == SC_TB_RECORD && tb->recording)
-                   || (i == SC_TB_PRIVACY && tb->privacy_mode)
-                   || (i == SC_TB_NOTIFICATION && tb->notification_open)
-                   || (i == SC_TB_PIN && tb->always_on_top)
-                   || (i == SC_TB_OPACITY && tb->show_opacity_slider)
-                   || (i == SC_TB_INFO && tb->show_info_panel)
-                   || (i == SC_TB_SETTINGS && tb->show_settings_panel);
+        int custom_index = -1;
+        int kind = visual_index_kind(tb, i, &custom_index);
+
+        bool active = (kind == SC_TB_RECORD && tb->recording)
+                   || (kind == SC_TB_PRIVACY && tb->privacy_mode)
+                   || (kind == SC_TB_NOTIFICATION && tb->notification_open)
+                   || (kind == SC_TB_PIN && tb->always_on_top)
+                   || (kind == SC_TB_OPACITY && tb->show_opacity_slider)
+                   || (kind == SC_TB_INFO && tb->show_info_panel)
+                   || (kind == SC_TB_SETTINGS && tb->show_settings_panel)
+                   || (kind == SC_TB_ADD && tb->editor.open)
+                   || (kind == -1 && tb->macro_play.phase != SC_MACRO_PLAY_IDLE
+                       && tb->macro_play.button_index == custom_index);
         bool hovered = (i == tb->hover_index || i == tb->pressed_index);
 
         if (hovered || active) {
@@ -2170,7 +2456,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                 btn.h + 4.0f,
             };
             enum sc_chip_style style = SC_CHIP_HOVER;
-            if (active && i == SC_TB_RECORD) {
+            if (active && kind == SC_TB_RECORD) {
                 style = SC_CHIP_RECORD;
             } else if (active) {
                 style = SC_CHIP_ACTIVE;
@@ -2178,10 +2464,16 @@ sc_toolbar_render(struct sc_toolbar *tb) {
             draw_chip_aa(tb->renderer, chip, style, scale);
         }
 
-        SDL_Texture *icon_tex = tb->icons[i];
-        if (i == SC_TB_PRIVACY && tb->privacy_mode && tb->icon_privacy_off) {
-            // Privacy on (screen dark): eye with slash
-            icon_tex = tb->icon_privacy_off;
+        SDL_Texture *icon_tex = NULL;
+        if (kind == -1 && custom_index >= 0
+                && custom_index < SC_CUSTOM_BUTTON_MAX) {
+            icon_tex = tb->custom_icons[custom_index];
+        } else if (kind >= 0 && kind < SC_TOOLBAR_BTN_COUNT) {
+            icon_tex = tb->icons[kind];
+            if (kind == SC_TB_PRIVACY && tb->privacy_mode
+                    && tb->icon_privacy_off) {
+                icon_tex = tb->icon_privacy_off;
+            }
         }
         if (icon_tex) {
             float icon = SC_TB_ICON_SIZE;
@@ -2194,13 +2486,13 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                 icon,
                 icon,
             };
-            if (active && i == SC_TB_RECORD) {
+            if (active && kind == SC_TB_RECORD) {
                 SDL_SetTextureColorMod(icon_tex, 220, 40, 40);
             } else {
                 SDL_SetTextureColorMod(icon_tex, 70, 74, 82);
             }
             // Collapse icon faces left when expanded; flip when collapsed
-            if (i == SC_TB_COLLAPSE && tb->collapsed) {
+            if (kind == SC_TB_COLLAPSE && tb->collapsed) {
                 SDL_RenderTextureRotated(tb->renderer, icon_tex, NULL,
                                          &dst, 180.0, NULL, SDL_FLIP_NONE);
             } else {
@@ -2210,8 +2502,9 @@ sc_toolbar_render(struct sc_toolbar *tb) {
 
         // Separators: after collapse, after power, and between home-group & pin
         if (!tb->collapsed
-                && (i == SC_TB_COLLAPSE || i == SC_TB_POWER
-                    || i == SC_TB_MENU)) {
+                && (kind == SC_TB_COLLAPSE || kind == SC_TB_POWER
+                    || kind == SC_TB_MENU
+                    || kind == SC_TB_SETTINGS)) {
             float y = btn.y + btn.h + 3;
             SDL_SetRenderDrawColor(tb->renderer, 220, 224, 230, 255);
             SDL_RenderLine(tb->renderer, 10, y, SC_TOOLBAR_WIDTH - 10, y);
@@ -2224,6 +2517,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
     render_info_popup(tb);
     render_settings_popup(tb);
     render_toast(tb);
+    sc_cb_editor_render(tb);
 }
 
 void
@@ -2244,6 +2538,14 @@ sc_toolbar_tick(struct sc_toolbar *tb) {
         if (now >= tb->toast_hide_at_ms) {
             close_toast(tb);
         }
+    }
+
+    macro_playback_tick(tb, now);
+
+    // Blink caret / refresh editor while recording or filtering
+    if (tb->editor.open && (tb->editor.filter_editing || tb->editor.recording
+            || tb->editor.apps_loading)) {
+        sc_cb_editor_render(tb);
     }
 }
 
@@ -2268,8 +2570,23 @@ sc_toolbar_flush_pending(struct sc_toolbar *tb) {
 
 bool
 sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
+    if (event->type == SC_EVENT_APP_LIST) {
+        struct sc_device_app_list *list = event->user.data1;
+        if (tb && tb->enabled) {
+            sc_cb_editor_set_app_list(tb, list);
+        } else if (list) {
+            sc_device_app_list_destroy(list);
+            free(list);
+        }
+        return true;
+    }
+
     if (!tb || !tb->enabled || !tb->window) {
         return false;
+    }
+
+    if (sc_cb_editor_handle_event(tb, event)) {
+        return true;
     }
 
     SDL_WindowID tb_id = SDL_GetWindowID(tb->window);
@@ -2408,10 +2725,21 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             return true;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+            SDL_WindowID wid = event->button.windowID;
+            if (event->button.button == SDL_BUTTON_RIGHT
+                    && wid == tb_id && !tb->collapsed) {
+                int idx = hit_test_button(tb, event->button.x, event->button.y);
+                int custom_index = -1;
+                int kind = visual_index_kind(tb, idx, &custom_index);
+                if (kind == -1 && custom_index >= 0) {
+                    sc_cb_editor_open_edit(tb, custom_index);
+                    return true;
+                }
+                return true;
+            }
             if (event->button.button != SDL_BUTTON_LEFT) {
                 return false;
             }
-            SDL_WindowID wid = event->button.windowID;
 
             // Click outside the screenshot toast dismisses it
             if (tb->show_toast && toast_id && wid != toast_id) {

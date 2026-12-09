@@ -1,16 +1,24 @@
 package com.genymobile.scrcpy.control;
 
+import com.genymobile.scrcpy.model.DeviceApp;
+
+import java.util.List;
+
 public final class DeviceMessage {
 
     public static final int TYPE_CLIPBOARD = 0;
     public static final int TYPE_ACK_CLIPBOARD = 1;
     public static final int TYPE_UHID_OUTPUT = 2;
+    public static final int TYPE_APP_LIST = 3;
+
+    public static final int APP_FLAG_SYSTEM = 0x01;
 
     private int type;
     private String text;
     private long sequence;
     private int id;
     private byte[] data;
+    private List<DeviceApp> apps;
 
     private DeviceMessage() {
     }
@@ -37,6 +45,13 @@ public final class DeviceMessage {
         return event;
     }
 
+    public static DeviceMessage createAppList(List<DeviceApp> apps) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_APP_LIST;
+        event.apps = apps;
+        return event;
+    }
+
     public int getType() {
         return type;
     }
@@ -55,5 +70,9 @@ public final class DeviceMessage {
 
     public byte[] getData() {
         return data;
+    }
+
+    public List<DeviceApp> getApps() {
+        return apps;
     }
 }

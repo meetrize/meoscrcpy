@@ -15,6 +15,20 @@ enum sc_device_msg_type {
     DEVICE_MSG_TYPE_CLIPBOARD,
     DEVICE_MSG_TYPE_ACK_CLIPBOARD,
     DEVICE_MSG_TYPE_UHID_OUTPUT,
+    DEVICE_MSG_TYPE_APP_LIST,
+};
+
+#define SC_DEVICE_APP_FLAG_SYSTEM 0x01
+
+struct sc_device_app {
+    char *package; // owned
+    char *name; // owned
+    bool system;
+};
+
+struct sc_device_app_list {
+    struct sc_device_app *apps; // owned array
+    size_t count;
 };
 
 struct sc_device_msg {
@@ -31,8 +45,12 @@ struct sc_device_msg {
             uint16_t size;
             uint8_t *data; // owned, to be freed by free()
         } uhid_output;
+        struct sc_device_app_list app_list;
     };
 };
+
+void
+sc_device_app_list_destroy(struct sc_device_app_list *list);
 
 // return the number of bytes consumed (0 for no msg available, -1 on error)
 ssize_t

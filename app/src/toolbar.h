@@ -8,10 +8,12 @@
 #include <SDL3/SDL.h>
 
 #include "controller.h"
+#include "custom_button_ui.h"
+#include "custom_buttons.h"
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 40
-#define SC_TOOLBAR_BTN_COUNT 17
+#define SC_TOOLBAR_BTN_COUNT 18
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 #define SC_TOAST_PATH_MAX 512
@@ -31,6 +33,23 @@ struct sc_device_info {
     char storage[64];
     char memory[64];
     bool valid;
+};
+
+enum sc_macro_play_phase {
+    SC_MACRO_PLAY_IDLE = 0,
+    SC_MACRO_PLAY_WAIT_LAUNCH,
+    SC_MACRO_PLAY_WAIT_STEP,
+    SC_MACRO_PLAY_DOWN,
+    SC_MACRO_PLAY_UP,
+};
+
+struct sc_macro_playback {
+    enum sc_macro_play_phase phase;
+    int button_index;
+    size_t step_index;
+    uint32_t next_at_ms;
+    float pending_x;
+    float pending_y;
 };
 
 struct sc_toolbar {
@@ -93,6 +112,12 @@ struct sc_toolbar {
     SDL_Renderer *settings_renderer;
     SDL_Window *toast_window;
     SDL_Renderer *toast_renderer;
+
+    // Custom app buttons
+    struct sc_custom_buttons custom;
+    SDL_Texture *custom_icons[SC_CUSTOM_BUTTON_MAX];
+    struct sc_custom_button_editor editor;
+    struct sc_macro_playback macro_play;
 };
 
 struct sc_toolbar_params {
@@ -132,5 +157,29 @@ sc_toolbar_flush_pending(struct sc_toolbar *tb);
 // Return true if the event was consumed by the toolbar / its popups
 bool
 sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event);
+
+// Reload custom button icon textures after store changes
+void
+sc_toolbar_reload_custom_icons(struct sc_toolbar *tb);
+
+// Request device app list (GET_APPS)
+void
+sc_toolbar_request_apps(struct sc_toolbar *tb);
+
+// Helpers shared with custom button editor
+void
+sc_toolbar_popup_initial_position(struct sc_toolbar *tb, int popup_w,
+                                  int popup_h, int *out_x, int *out_y);
+
+void
+sc_toolbar_render_text_line(struct sc_toolbar *tb, SDL_Renderer *renderer,
+                            const char *text, float x, float y,
+                            SDL_Color color);
+
+SDL_Texture *
+sc_toolbar_load_icon_texture(SDL_Renderer *renderer, const char *relative);
+
+SDL_Texture *
+sc_toolbar_load_icon_file(SDL_Renderer *renderer, const char *path);
 
 #endif

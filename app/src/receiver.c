@@ -154,6 +154,27 @@ process_msg(struct sc_receiver *receiver, struct sc_device_msg *msg) {
             }
 
             break;
+        case DEVICE_MSG_TYPE_APP_LIST: {
+            // Take ownership of the app list (do not destroy the msg fields)
+            struct sc_device_app_list *list = malloc(sizeof(*list));
+            if (!list) {
+                LOG_OOM();
+                sc_device_app_list_destroy(&msg->app_list);
+                return;
+            }
+            *list = msg->app_list;
+            msg->app_list.apps = NULL;
+            msg->app_list.count = 0;
+
+            LOGI("Received app list (%zu apps)", list->count);
+            bool ok = sc_push_event_with_data(SC_EVENT_APP_LIST, list);
+            if (!ok) {
+                LOGW("Could not post app list event");
+                sc_device_app_list_destroy(list);
+                free(list);
+            }
+            break;
+        }
     }
 }
 
