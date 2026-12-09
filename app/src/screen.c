@@ -341,6 +341,7 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
 
 end:
     sc_sdl_render_present(renderer);
+    sc_toolbar_tick(&screen->toolbar);
     sc_toolbar_render(&screen->toolbar);
 }
 

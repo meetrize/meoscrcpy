@@ -100,6 +100,8 @@ else
     ]
     if host_machine.system() == 'darwin'
         feature_test_macros += '-D_DARWIN_C_SOURCE'
+        src += ['src/sys/macos/app_icon.m']
+        add_languages('objc', native: false, required: true)
     endif
 endif
 
@@ -181,6 +183,12 @@ if host_machine.system() == 'windows'
     dependencies += cc.find_library('ws2_32')
 endif
 
+if host_machine.system() == 'darwin'
+    dependencies += dependency('appleframeworks',
+                               modules: ['Cocoa', 'Foundation'],
+                               required: true)
+endif
+
 check_functions = [
     'strdup',
     'asprintf',
@@ -237,11 +245,17 @@ configure_file(configuration: conf, output: 'config.h')
 
 src_dir = include_directories('src')
 
+scrcpy_objc_args = []
+if host_machine.system() == 'darwin'
+    scrcpy_objc_args += ['-fobjc-arc']
+endif
+
 executable('scrcpy', src,
            dependencies: dependencies,
            include_directories: src_dir,
            install: true,
-           c_args: [])
+           c_args: [],
+           objc_args: scrcpy_objc_args)
 
 # <https://mesonbuild.com/Builtin-options.html#directories>
 datadir = get_option('datadir') # by default 'share'
@@ -254,6 +268,8 @@ install_data('data/disconnected.png',
 install_subdir('data/toolbar',
                install_dir: datadir / 'scrcpy',
                exclude_files: ['LICENSE.txt'])
+install_subdir('data/phone_icons',
+               install_dir: datadir / 'scrcpy')
 install_data('data/zsh-completion/_scrcpy',
              install_dir: datadir / 'zsh/site-functions')
 install_data('data/bash-completion/scrcpy',

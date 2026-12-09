@@ -19,6 +19,11 @@
 #include "util/log.h"
 #include "util/process.h"
 #include "util/sdl.h"
+#include "util/tick.h"
+
+#ifdef __APPLE__
+# include "sys/macos/app_icon.h"
+#endif
 
 enum sc_toolbar_action {
     SC_TB_SCREENSHOT = 0,
@@ -36,6 +41,8 @@ enum sc_toolbar_action {
     SC_TB_PIN,
     SC_TB_OPACITY,
     SC_TB_INFO,
+    SC_TB_AUTOHIDE,
+    SC_TB_SETTINGS,
 };
 
 static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
@@ -54,13 +61,51 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/pin.png",
     "toolbar/opacity.png",
     "toolbar/info.png",
+    "toolbar/autohide.png",
+    "toolbar/settings.png",
 };
 
-#define SC_TB_ICON_SIZE 22
-#define SC_TB_OPACITY_W 140
-#define SC_TB_OPACITY_H 40
+static const char *const PHONE_ICON_FILES[SC_PHONE_ICON_COUNT] = {
+    "phone_icons/default.png",
+    "phone_icons/android.png",
+    "phone_icons/iphone.png",
+    "phone_icons/smartphone.png",
+    "phone_icons/tablet.png",
+    "phone_icons/devices.png",
+    "phone_icons/phonelink.png",
+};
+
+static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
+    "默认",
+    "Android",
+    "iPhone",
+    "手机",
+    "平板",
+    "多设备",
+    "互联",
+};
+
+#define SC_TB_ICON_SIZE 20
+#define SC_TB_OPACITY_W 168
+#define SC_TB_OPACITY_H 28
 #define SC_TB_INFO_W 300
 #define SC_TB_INFO_H 340
+#define SC_TB_SETTINGS_W 360
+#define SC_TB_SETTINGS_H 420
+#define SC_EDGE_THRESHOLD 24
+#define SC_EDGE_PEEK 8
+#define SC_EDGE_HIDE_DELAY_MS 600
+#define SC_APP_ICON_SIZE 256
+#define SC_CARET_BLINK_MS 530
+
+static char *resolve_icon_path(const char *relative);
+static void close_opacity_popup(struct sc_toolbar *tb);
+static void close_info_popup(struct sc_toolbar *tb);
+static void close_settings_popup(struct sc_toolbar *tb);
+static SDL_FRect settings_title_field_rect(void);
+static void render_settings_popup(struct sc_toolbar *tb);
+static void start_title_editing(struct sc_toolbar *tb);
+static void stop_title_editing(struct sc_toolbar *tb);
 
 static void
 inject_keycode(struct sc_toolbar *tb, enum android_keycode keycode) {
@@ -545,8 +590,9 @@ action_pin_toggle(struct sc_toolbar *tb) {
     if (tb->window) {
         SDL_SetWindowAlwaysOnTop(tb->window, tb->always_on_top);
     }
+    // Opacity slider is a transient borderless control — keep it above
     if (tb->opacity_window) {
-        SDL_SetWindowAlwaysOnTop(tb->opacity_window, tb->always_on_top);
+        SDL_SetWindowAlwaysOnTop(tb->opacity_window, true);
     }
     if (tb->info_window) {
         SDL_SetWindowAlwaysOnTop(tb->info_window, tb->always_on_top);
@@ -566,6 +612,307 @@ apply_opacity(struct sc_toolbar *tb) {
     if (!ok) {
         LOGW("Could not set window opacity: %s", SDL_GetError());
     }
+}
+
+static bool
+get_display_bounds_for_window(SDL_Window *window, SDL_Rect *bounds) {
+    SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    if (!display) {
+        display = SDL_GetPrimaryDisplay();
+    }
+    if (!display) {
+        return false;
+    }
+    return SDL_GetDisplayUsableBounds(display, bounds);
+}
+
+static enum sc_edge_side
+detect_near_edge(SDL_Window *window) {
+    SDL_Rect bounds;
+    if (!get_display_bounds_for_window(window, &bounds)) {
+        return SC_EDGE_NONE;
+    }
+    int x, y, w, h;
+    SDL_GetWindowPosition(window, &x, &y);
+    SDL_GetWindowSize(window, &w, &h);
+
+    int dist_l = x - bounds.x;
+    int dist_r = (bounds.x + bounds.w) - (x + w);
+    int dist_t = y - bounds.y;
+    int dist_b = (bounds.y + bounds.h) - (y + h);
+
+    int best = SC_EDGE_THRESHOLD + 1;
+    enum sc_edge_side edge = SC_EDGE_NONE;
+    if (dist_l <= SC_EDGE_THRESHOLD && dist_l < best) {
+        best = dist_l;
+        edge = SC_EDGE_LEFT;
+    }
+    if (dist_r <= SC_EDGE_THRESHOLD && dist_r < best) {
+        best = dist_r;
+        edge = SC_EDGE_RIGHT;
+    }
+    if (dist_t <= SC_EDGE_THRESHOLD && dist_t < best) {
+        best = dist_t;
+        edge = SC_EDGE_TOP;
+    }
+    if (dist_b <= SC_EDGE_THRESHOLD && dist_b < best) {
+        edge = SC_EDGE_BOTTOM;
+    }
+    return edge;
+}
+
+static void
+edge_restore(struct sc_toolbar *tb) {
+    if (!tb->edge_hidden || !tb->screen || !tb->screen->window) {
+        return;
+    }
+    SDL_SetWindowPosition(tb->screen->window, tb->saved_x, tb->saved_y);
+    SDL_SetWindowSize(tb->screen->window, tb->saved_w, tb->saved_h);
+    tb->edge_hidden = false;
+    tb->hide_edge = SC_EDGE_NONE;
+    if (tb->window) {
+        sc_sdl_show_window(tb->window);
+    }
+    sc_toolbar_sync(tb);
+    sc_toolbar_render(tb);
+    LOGD("Edge auto-hide: restored");
+}
+
+static void
+edge_hide(struct sc_toolbar *tb) {
+    if (!tb->edge_auto_hide || tb->edge_hidden || !tb->screen
+            || !tb->screen->window) {
+        return;
+    }
+    if (SDL_GetWindowFlags(tb->screen->window) & SDL_WINDOW_FULLSCREEN) {
+        return;
+    }
+
+    enum sc_edge_side edge = detect_near_edge(tb->screen->window);
+    if (edge == SC_EDGE_NONE) {
+        return;
+    }
+
+    SDL_Rect bounds;
+    if (!get_display_bounds_for_window(tb->screen->window, &bounds)) {
+        return;
+    }
+
+    int x, y, w, h;
+    SDL_GetWindowPosition(tb->screen->window, &x, &y);
+    SDL_GetWindowSize(tb->screen->window, &w, &h);
+    tb->saved_x = x;
+    tb->saved_y = y;
+    tb->saved_w = w;
+    tb->saved_h = h;
+    tb->hide_edge = edge;
+
+    int nx = x;
+    int ny = y;
+    switch (edge) {
+        case SC_EDGE_LEFT:
+            nx = bounds.x - w + SC_EDGE_PEEK;
+            break;
+        case SC_EDGE_RIGHT:
+            nx = bounds.x + bounds.w - SC_EDGE_PEEK;
+            break;
+        case SC_EDGE_TOP:
+            ny = bounds.y - h + SC_EDGE_PEEK;
+            break;
+        case SC_EDGE_BOTTOM:
+            ny = bounds.y + bounds.h - SC_EDGE_PEEK;
+            break;
+        default:
+            break;
+    }
+
+    // Hide toolbar while collapsed
+    if (tb->window) {
+        sc_sdl_hide_window(tb->window);
+    }
+    close_opacity_popup(tb);
+    close_info_popup(tb);
+    close_settings_popup(tb);
+
+    SDL_SetWindowPosition(tb->screen->window, nx, ny);
+    tb->edge_hidden = true;
+    LOGI("Edge auto-hide: hidden to %s",
+         edge == SC_EDGE_LEFT ? "left" :
+         edge == SC_EDGE_RIGHT ? "right" :
+         edge == SC_EDGE_TOP ? "top" : "bottom");
+}
+
+static bool
+mouse_near_hidden_edge(struct sc_toolbar *tb) {
+    if (!tb->edge_hidden) {
+        return false;
+    }
+    SDL_Rect bounds;
+    if (!get_display_bounds_for_window(tb->screen->window, &bounds)) {
+        return false;
+    }
+    float mx, my;
+    SDL_GetGlobalMouseState(&mx, &my);
+    int mxi = (int) mx;
+    int myi = (int) my;
+    const int zone = 16;
+
+    switch (tb->hide_edge) {
+        case SC_EDGE_LEFT:
+            return mxi <= bounds.x + zone;
+        case SC_EDGE_RIGHT:
+            return mxi >= bounds.x + bounds.w - zone;
+        case SC_EDGE_TOP:
+            return myi <= bounds.y + zone;
+        case SC_EDGE_BOTTOM:
+            return myi >= bounds.y + bounds.h - zone;
+        default:
+            return false;
+    }
+}
+
+static void
+apply_window_title(struct sc_toolbar *tb, const char *title) {
+    if (!title || !*title || !tb->screen || !tb->screen->window) {
+        return;
+    }
+    snprintf(tb->custom_title, sizeof(tb->custom_title), "%s", title);
+    SDL_SetWindowTitle(tb->screen->window, tb->custom_title);
+    LOGI("Window title set to: %s", tb->custom_title);
+}
+
+// Scale a full-color icon (e.g. default.png) to the Dock size.
+static SDL_Surface *
+scale_app_icon_surface(SDL_Surface *src) {
+    if (!src) {
+        return NULL;
+    }
+    SDL_Surface *out =
+        SDL_CreateSurface(SC_APP_ICON_SIZE, SC_APP_ICON_SIZE,
+                          SDL_PIXELFORMAT_RGBA32);
+    if (!out) {
+        return NULL;
+    }
+    Uint32 clear = SDL_MapSurfaceRGBA(out, 0, 0, 0, 0);
+    SDL_FillSurfaceRect(out, NULL, clear);
+    if (!SDL_BlitSurfaceScaled(src, NULL, out, NULL, SDL_SCALEMODE_LINEAR)) {
+        SDL_DestroySurface(out);
+        return NULL;
+    }
+    return out;
+}
+
+// Material glyphs are dark-on-transparent and nearly invisible in the Dock
+// without a solid plate and inverted (white) silhouette.
+static SDL_Surface *
+make_glyph_app_icon_surface(SDL_Surface *src) {
+    if (!src) {
+        return NULL;
+    }
+
+    SDL_Surface *out =
+        SDL_CreateSurface(SC_APP_ICON_SIZE, SC_APP_ICON_SIZE,
+                          SDL_PIXELFORMAT_RGBA32);
+    if (!out) {
+        return NULL;
+    }
+
+    Uint32 bg = SDL_MapSurfaceRGBA(out, 245, 245, 245, 255);
+    SDL_FillSurfaceRect(out, NULL, bg);
+
+    SDL_Rect plate = {
+        SC_APP_ICON_SIZE / 10,
+        SC_APP_ICON_SIZE / 10,
+        SC_APP_ICON_SIZE - SC_APP_ICON_SIZE / 5,
+        SC_APP_ICON_SIZE - SC_APP_ICON_SIZE / 5,
+    };
+    Uint32 plate_color = SDL_MapSurfaceRGBA(out, 66, 133, 244, 255);
+    SDL_FillSurfaceRect(out, &plate, plate_color);
+
+    int pad = SC_APP_ICON_SIZE / 5;
+    SDL_Rect dst = {
+        pad,
+        pad,
+        SC_APP_ICON_SIZE - 2 * pad,
+        SC_APP_ICON_SIZE - 2 * pad,
+    };
+
+    SDL_Surface *scaled =
+        SDL_CreateSurface(dst.w, dst.h, SDL_PIXELFORMAT_RGBA32);
+    if (!scaled) {
+        return out;
+    }
+    if (!SDL_BlitSurfaceScaled(src, NULL, scaled, NULL,
+                               SDL_SCALEMODE_LINEAR)) {
+        SDL_DestroySurface(scaled);
+        return out;
+    }
+
+    if (SDL_LockSurface(scaled)) {
+        Uint8 *pixels = (Uint8 *) scaled->pixels;
+        for (int y = 0; y < scaled->h; ++y) {
+            Uint8 *row = pixels + y * scaled->pitch;
+            for (int x = 0; x < scaled->w; ++x) {
+                Uint8 *p = row + x * 4;
+                if (p[3] > 32) {
+                    p[0] = 255;
+                    p[1] = 255;
+                    p[2] = 255;
+                }
+            }
+        }
+        SDL_UnlockSurface(scaled);
+    }
+
+    SDL_BlitSurface(scaled, NULL, out, &dst);
+    SDL_DestroySurface(scaled);
+    return out;
+}
+
+static void
+apply_phone_icon(struct sc_toolbar *tb, int index) {
+    if (index < 0 || index >= SC_PHONE_ICON_COUNT || !tb->screen
+            || !tb->screen->window) {
+        return;
+    }
+    char *path = resolve_icon_path(PHONE_ICON_FILES[index]);
+    if (!path) {
+        return;
+    }
+    SDL_Surface *surf = SDL_LoadPNG(path);
+    free(path);
+    if (!surf) {
+        LOGW("Could not load phone icon: %s", SDL_GetError());
+        return;
+    }
+
+    // index 0 is the full-color default logo; the rest are Material glyphs
+    SDL_Surface *icon = (index == 0) ? scale_app_icon_surface(surf)
+                                     : make_glyph_app_icon_surface(surf);
+    SDL_DestroySurface(surf);
+    if (!icon) {
+        LOGW("Could not prepare phone icon surface");
+        return;
+    }
+
+    if (!SDL_SetWindowIcon(tb->screen->window, icon)) {
+        LOGW("Could not set window icon: %s", SDL_GetError());
+    }
+    if (tb->window) {
+        SDL_SetWindowIcon(tb->window, icon);
+    }
+
+#ifdef __APPLE__
+    if (!sc_macos_set_app_icon_from_surface(icon, tb->screen->window)) {
+        LOGW("Could not set macOS Dock icon");
+    } else {
+        LOGI("macOS Dock icon updated: %s", PHONE_ICON_LABELS[index]);
+    }
+#endif
+
+    tb->selected_phone_icon = index;
+    LOGI("Window icon set to: %s", PHONE_ICON_LABELS[index]);
+    SDL_DestroySurface(icon);
 }
 
 static char *
@@ -679,37 +1026,110 @@ close_info_popup(struct sc_toolbar *tb) {
 }
 
 static void
-open_opacity_popup(struct sc_toolbar *tb) {
-    close_info_popup(tb);
-    if (tb->opacity_window) {
-        return;
+close_settings_popup(struct sc_toolbar *tb) {
+    stop_title_editing(tb);
+    // Textures are owned by the settings renderer
+    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
+        if (tb->phone_icon_tex[i]) {
+            SDL_DestroyTexture(tb->phone_icon_tex[i]);
+            tb->phone_icon_tex[i] = NULL;
+        }
     }
+    if (tb->settings_renderer) {
+        SDL_DestroyRenderer(tb->settings_renderer);
+        tb->settings_renderer = NULL;
+    }
+    if (tb->settings_window) {
+        SDL_DestroyWindow(tb->settings_window);
+        tb->settings_window = NULL;
+    }
+    tb->show_settings_panel = false;
+}
 
-    int mx, my, mw, mh;
-    SDL_GetWindowPosition(tb->window, &mx, &my);
-    SDL_GetWindowSize(tb->window, &mw, &mh);
-    (void) mh;
+// Place popups to the right of the toolbar (outside the phone window).
+static void
+popup_initial_position(struct sc_toolbar *tb, int popup_w, int popup_h,
+                       int *out_x, int *out_y) {
+    (void) popup_w;
+    int mx = 100;
+    int my = 100;
+    int mw = 0;
+    int mh = 400;
+    if (tb->screen && tb->screen->window) {
+        SDL_GetWindowPosition(tb->screen->window, &mx, &my);
+        SDL_GetWindowSize(tb->screen->window, &mw, &mh);
+    }
+    *out_x = mx + mw + SC_TOOLBAR_WIDTH + 12;
+    *out_y = my + (mh - popup_h) / 2;
+    if (*out_y < 40) {
+        *out_y = 40;
+    }
+}
 
-    int x = mx - SC_TB_OPACITY_W - 6;
-    int y = my + mh / 2 - SC_TB_OPACITY_H / 2;
-    // Place near opacity button
-    SDL_FRect btn;
-    get_button_rect(mh, SC_TB_OPACITY, &btn);
-    y = my + (int) btn.y - 4;
-
-    uint32_t flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY
-                   | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+static uint32_t
+popup_window_flags(struct sc_toolbar *tb) {
+    // Independent top-level window with system title bar (draggable).
+    // Do NOT parent to the main/toolbar window — that clips into the phone view.
+    uint32_t flags = SDL_WINDOW_UTILITY | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                   | SDL_WINDOW_RESIZABLE;
     if (tb->always_on_top) {
         flags |= SDL_WINDOW_ALWAYS_ON_TOP;
     }
-    tb->opacity_window =
-        sc_sdl_create_window("scrcpy-opacity", x, y, SC_TB_OPACITY_W,
-                             SC_TB_OPACITY_H, flags);
-    if (!tb->opacity_window) {
-        LOGW("Could not create opacity popup: %s", SDL_GetError());
+    return flags;
+}
+
+static uint32_t
+opacity_slider_flags(struct sc_toolbar *tb) {
+    // Borderless floating slider only — no title bar / chrome.
+    uint32_t flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY
+                   | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_ALWAYS_ON_TOP;
+    (void) tb;
+    return flags;
+}
+
+static void
+opacity_slider_position(struct sc_toolbar *tb, int *out_x, int *out_y) {
+    int x = 100;
+    int y = 100;
+    if (tb->window) {
+        int tw, th;
+        SDL_GetWindowPosition(tb->window, &x, &y);
+        SDL_GetWindowSize(tb->window, &tw, &th);
+        SDL_FRect btn;
+        get_button_rect(th, SC_TB_OPACITY, &btn);
+        x = x + tw + 8;
+        y = y + (int) btn.y + (int) ((btn.h - SC_TB_OPACITY_H) / 2);
+    } else {
+        popup_initial_position(tb, SC_TB_OPACITY_W, SC_TB_OPACITY_H, &x, &y);
+    }
+    if (y < 40) {
+        y = 40;
+    }
+    *out_x = x;
+    *out_y = y;
+}
+
+static void
+open_opacity_popup(struct sc_toolbar *tb) {
+    close_info_popup(tb);
+    close_settings_popup(tb);
+    if (tb->opacity_window) {
+        SDL_RaiseWindow(tb->opacity_window);
         return;
     }
-    SDL_SetWindowParent(tb->opacity_window, tb->window);
+
+    int x, y;
+    opacity_slider_position(tb, &x, &y);
+
+    tb->opacity_window =
+        sc_sdl_create_window("", x, y, SC_TB_OPACITY_W, SC_TB_OPACITY_H,
+                             opacity_slider_flags(tb));
+    if (!tb->opacity_window) {
+        LOGW("Could not create opacity slider: %s", SDL_GetError());
+        return;
+    }
+    // Keep the thin slider from taking keyboard focus away from the phone
+    SDL_SetWindowFocusable(tb->opacity_window, false);
     tb->opacity_renderer = SDL_CreateRenderer(tb->opacity_window, NULL);
     if (!tb->opacity_renderer) {
         LOGW("Could not create opacity renderer: %s", SDL_GetError());
@@ -722,36 +1142,24 @@ open_opacity_popup(struct sc_toolbar *tb) {
 static void
 open_info_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
+    close_settings_popup(tb);
     refresh_device_info(tb);
 
     if (tb->info_window) {
+        SDL_RaiseWindow(tb->info_window);
         return;
     }
 
-    int mx, my, mw, mh;
-    SDL_GetWindowPosition(tb->window, &mx, &my);
-    SDL_GetWindowSize(tb->window, &mw, &mh);
-    (void) mw;
+    int x, y;
+    popup_initial_position(tb, SC_TB_INFO_W, SC_TB_INFO_H, &x, &y);
 
-    int x = mx - SC_TB_INFO_W - 6;
-    int y = my + (mh - SC_TB_INFO_H) / 2;
-    if (y < my) {
-        y = my;
-    }
-
-    uint32_t flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY
-                   | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (tb->always_on_top) {
-        flags |= SDL_WINDOW_ALWAYS_ON_TOP;
-    }
     tb->info_window =
-        sc_sdl_create_window("scrcpy-info", x, y, SC_TB_INFO_W, SC_TB_INFO_H,
-                             flags);
+        sc_sdl_create_window("手机信息", x, y, SC_TB_INFO_W, SC_TB_INFO_H,
+                             popup_window_flags(tb));
     if (!tb->info_window) {
         LOGW("Could not create info popup: %s", SDL_GetError());
         return;
     }
-    SDL_SetWindowParent(tb->info_window, tb->window);
     tb->info_renderer = SDL_CreateRenderer(tb->info_window, NULL);
     if (!tb->info_renderer) {
         LOGW("Could not create info renderer: %s", SDL_GetError());
@@ -759,6 +1167,80 @@ open_info_popup(struct sc_toolbar *tb) {
         return;
     }
     tb->show_info_panel = true;
+}
+
+static void
+start_title_editing(struct sc_toolbar *tb) {
+    if (!tb->settings_window) {
+        return;
+    }
+    tb->title_editing = true;
+    SDL_FRect field = settings_title_field_rect();
+    field.w = SC_TB_SETTINGS_W - 32;
+    SDL_Rect area = {
+        (int) field.x,
+        (int) field.y,
+        (int) field.w,
+        (int) field.h,
+    };
+    SDL_SetTextInputArea(tb->settings_window, &area, 0);
+    SDL_StartTextInput(tb->settings_window);
+}
+
+static void
+stop_title_editing(struct sc_toolbar *tb) {
+    if (tb->settings_window && tb->title_editing) {
+        SDL_StopTextInput(tb->settings_window);
+    }
+    tb->title_editing = false;
+}
+
+static void
+open_settings_popup(struct sc_toolbar *tb) {
+    close_opacity_popup(tb);
+    close_info_popup(tb);
+
+    if (tb->settings_window) {
+        SDL_RaiseWindow(tb->settings_window);
+        start_title_editing(tb);
+        render_settings_popup(tb);
+        return;
+    }
+
+    if (!tb->custom_title[0] && tb->screen && tb->screen->window) {
+        const char *cur = SDL_GetWindowTitle(tb->screen->window);
+        if (cur) {
+            snprintf(tb->custom_title, sizeof(tb->custom_title), "%s", cur);
+        }
+    }
+    snprintf(tb->title_draft, sizeof(tb->title_draft), "%s",
+             tb->custom_title[0] ? tb->custom_title : "");
+
+    int x, y;
+    popup_initial_position(tb, SC_TB_SETTINGS_W, SC_TB_SETTINGS_H, &x, &y);
+
+    tb->settings_window =
+        sc_sdl_create_window("设置", x, y, SC_TB_SETTINGS_W, SC_TB_SETTINGS_H,
+                             popup_window_flags(tb));
+    if (!tb->settings_window) {
+        LOGW("Could not create settings popup: %s", SDL_GetError());
+        return;
+    }
+    tb->settings_renderer = SDL_CreateRenderer(tb->settings_window, NULL);
+    if (!tb->settings_renderer) {
+        LOGW("Could not create settings renderer: %s", SDL_GetError());
+        close_settings_popup(tb);
+        return;
+    }
+
+    // Load phone icon textures for the picker (bound to this renderer)
+    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
+        tb->phone_icon_tex[i] =
+            load_icon_texture(tb->settings_renderer, PHONE_ICON_FILES[i]);
+    }
+
+    tb->show_settings_panel = true;
+    start_title_editing(tb);
 }
 
 static void
@@ -787,6 +1269,9 @@ render_opacity_popup(struct sc_toolbar *tb) {
         return;
     }
 
+    int ww, wh;
+    SDL_GetWindowSize(tb->opacity_window, &ww, &wh);
+
     SDL_Renderer *r = tb->opacity_renderer;
     float scale = SDL_GetWindowPixelDensity(tb->opacity_window);
     if (scale == 0) {
@@ -794,21 +1279,34 @@ render_opacity_popup(struct sc_toolbar *tb) {
     }
     SDL_SetRenderScale(r, scale, scale);
 
-    SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+    // Compact floating bar: light background + track + knob + %
+    SDL_SetRenderDrawColor(r, 250, 250, 250, 255);
     SDL_RenderClear(r);
-    SDL_SetRenderDrawColor(r, 180, 180, 180, 255);
-    SDL_FRect border = {0, 0, SC_TB_OPACITY_W, SC_TB_OPACITY_H};
+    SDL_SetRenderDrawColor(r, 200, 200, 200, 255);
+    SDL_FRect border = {0, 0, (float) ww, (float) wh};
     SDL_RenderRect(r, &border);
 
-    SDL_FRect track = {12, SC_TB_OPACITY_H / 2.f - 2, SC_TB_OPACITY_W - 24, 4};
-    SDL_SetRenderDrawColor(r, 200, 200, 200, 255);
+    float track_x = 12;
+    float track_w = (float) ww - 52;
+    float track_y = wh / 2.f - 3;
+    SDL_FRect track = {track_x, track_y, track_w, 6};
+    SDL_SetRenderDrawColor(r, 210, 210, 210, 255);
     SDL_RenderFillRect(r, &track);
 
     float t = (tb->opacity - 0.2f) / 0.8f;
     float kx = track.x + t * track.w;
+    SDL_SetRenderDrawColor(r, 66, 133, 244, 255);
+    SDL_FRect filled = {track.x, track.y, t * track.w, track.h};
+    SDL_RenderFillRect(r, &filled);
+
     SDL_SetRenderDrawColor(r, 66, 66, 66, 255);
-    SDL_FRect knob = {kx - 6, 10, 12, SC_TB_OPACITY_H - 20};
+    SDL_FRect knob = {kx - 6, track.y - 5, 12, track.h + 10};
     SDL_RenderFillRect(r, &knob);
+
+    char pct[16];
+    snprintf(pct, sizeof(pct), "%d%%", (int) (tb->opacity * 100 + 0.5f));
+    SDL_Color fg = {80, 80, 80, 255};
+    render_text_line(tb, r, pct, (float) ww - 36, wh / 2.f - 8, fg);
 
     SDL_RenderPresent(r);
 }
@@ -870,6 +1368,120 @@ render_info_popup(struct sc_toolbar *tb) {
     SDL_RenderPresent(r);
 }
 
+static SDL_FRect
+settings_title_field_rect(void) {
+    return (SDL_FRect){16, 40, SC_TB_SETTINGS_W - 32, 32};
+}
+
+static SDL_FRect
+settings_icon_rect(int index) {
+    const float start_y = 120;
+    const float size = 48;
+    const float gap = 12;
+    const int cols = 4;
+    int row = index / cols;
+    int col = index % cols;
+    return (SDL_FRect){
+        16 + col * (size + gap),
+        start_y + row * (size + gap + 18),
+        size,
+        size,
+    };
+}
+
+static void
+render_settings_popup(struct sc_toolbar *tb) {
+    if (!tb->settings_window || !tb->settings_renderer) {
+        return;
+    }
+
+    SDL_Renderer *r = tb->settings_renderer;
+    float scale = SDL_GetWindowPixelDensity(tb->settings_window);
+    if (scale == 0) {
+        scale = 1.0f;
+    }
+    SDL_SetRenderScale(r, scale, scale);
+
+    SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+    SDL_RenderClear(r);
+    SDL_SetRenderDrawColor(r, 180, 180, 180, 255);
+    SDL_FRect border = {0, 0, SC_TB_SETTINGS_W, SC_TB_SETTINGS_H};
+    SDL_RenderRect(r, &border);
+
+    SDL_Color fg = {40, 40, 40, 255};
+    SDL_Color hint = {120, 120, 120, 255};
+
+    render_text_line(tb, r, "窗口标题（点击输入，回车应用）", 16, 16, hint);
+
+    SDL_FRect field = settings_title_field_rect();
+    // Leave room for apply button on the right visually overlapping - use full width field
+    field.w = SC_TB_SETTINGS_W - 32;
+    SDL_SetRenderDrawColor(r, 245, 245, 245, 255);
+    SDL_RenderFillRect(r, &field);
+    SDL_SetRenderDrawColor(r, tb->title_editing ? 66 : 180,
+                           tb->title_editing ? 133 : 180,
+                           tb->title_editing ? 244 : 180, 255);
+    SDL_RenderRect(r, &field);
+
+    // While editing, hide the placeholder so the blinking caret is obvious
+    if (tb->title_draft[0]) {
+        render_text_line(tb, r, tb->title_draft, field.x + 8, field.y + 6, fg);
+    } else if (!tb->title_editing) {
+        render_text_line(tb, r, "输入标题…", field.x + 8, field.y + 6, hint);
+    }
+
+    // Blinking caret while the title field is focused
+    if (tb->title_editing) {
+        int text_w = 0;
+        int text_h = 0;
+        if (tb->font && tb->title_draft[0]) {
+            TTF_GetStringSize((TTF_Font *) tb->font, tb->title_draft, 0,
+                              &text_w, &text_h);
+            (void) text_h;
+        }
+        uint32_t ms = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
+        if ((ms / SC_CARET_BLINK_MS) % 2 == 0) {
+            float cx = field.x + 8 + (float) text_w + 1;
+            if (cx > field.x + field.w - 6) {
+                cx = field.x + field.w - 6;
+            }
+            float cy = field.y + 5;
+            float ch = field.h - 10;
+            SDL_SetRenderDrawColor(r, 30, 30, 30, 255);
+            SDL_FRect caret = {cx, cy, 2, ch};
+            SDL_RenderFillRect(r, &caret);
+        }
+    }
+
+    render_text_line(tb, r, "窗口图标（不同类型手机）", 16, 88, hint);
+
+    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
+        SDL_FRect ir = settings_icon_rect(i);
+        bool selected = (i == tb->selected_phone_icon);
+        SDL_SetRenderDrawColor(r, selected ? 220 : 245,
+                               selected ? 235 : 245,
+                               selected ? 255 : 245, 255);
+        SDL_RenderFillRect(r, &ir);
+        SDL_SetRenderDrawColor(r, selected ? 66 : 200,
+                               selected ? 133 : 200,
+                               selected ? 244 : 200, 255);
+        SDL_RenderRect(r, &ir);
+
+        if (tb->phone_icon_tex[i]) {
+            SDL_FRect dst = {ir.x + 8, ir.y + 8, ir.w - 16, ir.h - 16};
+            SDL_SetTextureColorMod(tb->phone_icon_tex[i], 40, 40, 40);
+            SDL_RenderTexture(r, tb->phone_icon_tex[i], NULL, &dst);
+        }
+        render_text_line(tb, r, PHONE_ICON_LABELS[i], ir.x, ir.y + ir.h + 2,
+                         hint);
+    }
+
+    render_text_line(tb, r, "提示: 贴边隐藏需窗口靠近屏幕边缘", 16,
+                     SC_TB_SETTINGS_H - 36, hint);
+
+    SDL_RenderPresent(r);
+}
+
 static void
 activate_button(struct sc_toolbar *tb, int index) {
     switch ((enum sc_toolbar_action) index) {
@@ -924,6 +1536,21 @@ activate_button(struct sc_toolbar *tb, int index) {
                 close_info_popup(tb);
             } else {
                 open_info_popup(tb);
+            }
+            break;
+        case SC_TB_AUTOHIDE:
+            tb->edge_auto_hide = !tb->edge_auto_hide;
+            if (!tb->edge_auto_hide && tb->edge_hidden) {
+                edge_restore(tb);
+            }
+            LOGI("Edge auto-hide %s",
+                 tb->edge_auto_hide ? "enabled" : "disabled");
+            break;
+        case SC_TB_SETTINGS:
+            if (tb->show_settings_panel) {
+                close_settings_popup(tb);
+            } else {
+                open_settings_popup(tb);
             }
             break;
     }
@@ -1048,11 +1675,18 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
 
     close_opacity_popup(tb);
     close_info_popup(tb);
+    close_settings_popup(tb);
 
     for (int i = 0; i < SC_TOOLBAR_BTN_COUNT; ++i) {
         if (tb->icons[i]) {
             SDL_DestroyTexture(tb->icons[i]);
             tb->icons[i] = NULL;
+        }
+    }
+    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
+        if (tb->phone_icon_tex[i]) {
+            SDL_DestroyTexture(tb->phone_icon_tex[i]);
+            tb->phone_icon_tex[i] = NULL;
         }
     }
 
@@ -1088,6 +1722,14 @@ sc_toolbar_sync(struct sc_toolbar *tb) {
         return;
     }
 
+    // While edge-hidden, keep toolbar hidden and skip docking
+    if (tb->edge_hidden) {
+        if (!(SDL_GetWindowFlags(tb->window) & SDL_WINDOW_HIDDEN)) {
+            sc_sdl_hide_window(tb->window);
+        }
+        return;
+    }
+
     int mx, my, mw, mh;
     SDL_GetWindowPosition(tb->screen->window, &mx, &my);
     SDL_GetWindowSize(tb->screen->window, &mw, &mh);
@@ -1105,21 +1747,15 @@ sc_toolbar_sync(struct sc_toolbar *tb) {
         sc_sdl_show_window(tb->window);
     }
 
-    // Keep popups aligned
+    // Keep the thin opacity slider docked beside the toolbar button
     if (tb->opacity_window) {
-        SDL_FRect btn;
-        get_button_rect(th, SC_TB_OPACITY, &btn);
-        SDL_SetWindowPosition(tb->opacity_window,
-                              tx - SC_TB_OPACITY_W - 6,
-                              ty + (int) btn.y - 4);
+        int ox, oy;
+        opacity_slider_position(tb, &ox, &oy);
+        SDL_SetWindowPosition(tb->opacity_window, ox, oy);
     }
-    if (tb->info_window) {
-        int iy = ty + (th - SC_TB_INFO_H) / 2;
-        if (iy < ty) {
-            iy = ty;
-        }
-        SDL_SetWindowPosition(tb->info_window, tx - SC_TB_INFO_W - 6, iy);
-    }
+
+    // Info / settings stay where the user dragged them.
+    (void) tw;
 }
 
 void
@@ -1153,7 +1789,9 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                    || (i == SC_TB_PRIVACY && tb->privacy_mode)
                    || (i == SC_TB_PIN && tb->always_on_top)
                    || (i == SC_TB_OPACITY && tb->show_opacity_slider)
-                   || (i == SC_TB_INFO && tb->show_info_panel);
+                   || (i == SC_TB_INFO && tb->show_info_panel)
+                   || (i == SC_TB_AUTOHIDE && tb->edge_auto_hide)
+                   || (i == SC_TB_SETTINGS && tb->show_settings_panel);
 
         if (i == tb->hover_index || i == tb->pressed_index || active) {
             SDL_SetRenderDrawColor(tb->renderer,
@@ -1194,6 +1832,45 @@ sc_toolbar_render(struct sc_toolbar *tb) {
 
     render_opacity_popup(tb);
     render_info_popup(tb);
+    render_settings_popup(tb);
+}
+
+void
+sc_toolbar_tick(struct sc_toolbar *tb) {
+    if (!tb || !tb->enabled || !tb->screen || !tb->screen->window) {
+        return;
+    }
+
+    if (tb->edge_hidden) {
+        if (mouse_near_hidden_edge(tb)) {
+            edge_restore(tb);
+        }
+        return;
+    }
+
+    if (!tb->edge_auto_hide || tb->edge_hidden) {
+        return;
+    }
+
+    // Hide after delay when focus is lost and cursor is away
+    if (tb->hide_after_ms) {
+        uint32_t now = (uint32_t) SC_TICK_TO_MS(sc_tick_now());
+        if (now >= tb->hide_after_ms) {
+            float mx, my;
+            SDL_GetGlobalMouseState(&mx, &my);
+            int wx, wy, ww, wh;
+            SDL_GetWindowPosition(tb->screen->window, &wx, &wy);
+            SDL_GetWindowSize(tb->screen->window, &ww, &wh);
+            bool over_main = mx >= wx && mx < wx + ww + SC_TOOLBAR_WIDTH
+                          && my >= wy && my < wy + wh;
+            if (!over_main
+                    && !(SDL_GetWindowFlags(tb->screen->window)
+                         & SDL_WINDOW_INPUT_FOCUS)) {
+                edge_hide(tb);
+            }
+            tb->hide_after_ms = 0;
+        }
+    }
 }
 
 bool
@@ -1207,29 +1884,41 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         tb->opacity_window ? SDL_GetWindowID(tb->opacity_window) : 0;
     SDL_WindowID info_id =
         tb->info_window ? SDL_GetWindowID(tb->info_window) : 0;
+    SDL_WindowID settings_id =
+        tb->settings_window ? SDL_GetWindowID(tb->settings_window) : 0;
 
     // Keep docked / stacking in sync with the main window
     if (tb->screen && tb->screen->window) {
         SDL_WindowID main_id = SDL_GetWindowID(tb->screen->window);
-        if (event->window.windowID == main_id) {
+        if (event->type >= SDL_EVENT_WINDOW_FIRST
+                && event->type <= SDL_EVENT_WINDOW_LAST
+                && event->window.windowID == main_id) {
             switch (event->type) {
                 case SDL_EVENT_WINDOW_MOVED:
                 case SDL_EVENT_WINDOW_RESIZED:
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
                 case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
-                    sc_toolbar_sync(tb);
-                    sc_toolbar_render(tb);
-                    break;
-                case SDL_EVENT_WINDOW_FOCUS_GAINED:
-                    // Raise toolbar with the main window (no always-on-top)
-                    if (tb->window && !tb->always_on_top) {
-                        SDL_RaiseWindow(tb->window);
+                    if (!tb->edge_hidden) {
+                        sc_toolbar_sync(tb);
+                        sc_toolbar_render(tb);
                     }
                     break;
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                    tb->hide_after_ms = 0;
+                    if (tb->edge_hidden) {
+                        edge_restore(tb);
+                    }
+                    // Do NOT SDL_RaiseWindow(toolbar) here: RaiseWindow also
+                    // steals keyboard/mouse focus, so a click's BUTTON_UP can
+                    // miss the main window and leave a stuck touch/drag.
+                    break;
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
-                    // Nothing special: without ALWAYS_ON_TOP the OS stacks
-                    // the parented toolbar with the main window.
+                    if (tb->edge_auto_hide && !tb->edge_hidden) {
+                        tb->hide_after_ms =
+                            (uint32_t) SC_TICK_TO_MS(sc_tick_now())
+                            + SC_EDGE_HIDE_DELAY_MS;
+                    }
                     break;
                 default:
                     break;
@@ -1237,11 +1926,87 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         }
     }
 
+    // Close independent popups via the window close button
+    if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        SDL_WindowID wid = event->window.windowID;
+        if (wid == opacity_id) {
+            close_opacity_popup(tb);
+            sc_toolbar_render(tb);
+            return true;
+        }
+        if (wid == info_id) {
+            close_info_popup(tb);
+            sc_toolbar_render(tb);
+            return true;
+        }
+        if (wid == settings_id) {
+            close_settings_popup(tb);
+            sc_toolbar_render(tb);
+            return true;
+        }
+    }
+
     switch (event->type) {
+        case SDL_EVENT_TEXT_INPUT: {
+            if (!tb->settings_window
+                    || event->text.windowID != settings_id
+                    || !tb->title_editing) {
+                break;
+            }
+            size_t cur = strlen(tb->title_draft);
+            size_t add = strlen(event->text.text);
+            if (cur + add < sizeof(tb->title_draft)) {
+                memcpy(tb->title_draft + cur, event->text.text, add + 1);
+            }
+            render_settings_popup(tb);
+            return true;
+        }
+        case SDL_EVENT_KEY_DOWN: {
+            if (!tb->settings_window
+                    || event->key.windowID != settings_id) {
+                break;
+            }
+            if (event->key.key == SDLK_BACKSPACE && tb->title_editing) {
+                size_t cur = strlen(tb->title_draft);
+                if (cur > 0) {
+                    // remove one UTF-8 trailing byte sequence simply
+                    tb->title_draft[cur - 1] = '\0';
+                    // strip continuation bytes
+                    while (cur > 1
+                            && ((unsigned char) tb->title_draft[cur - 2]
+                                & 0xC0) == 0x80) {
+                        tb->title_draft[--cur - 1] = '\0';
+                    }
+                }
+                render_settings_popup(tb);
+                return true;
+            }
+            if (event->key.key == SDLK_RETURN
+                    || event->key.key == SDLK_KP_ENTER) {
+                if (tb->title_draft[0]) {
+                    apply_window_title(tb, tb->title_draft);
+                }
+                render_settings_popup(tb);
+                return true;
+            }
+            if (event->key.key == SDLK_ESCAPE) {
+                close_settings_popup(tb);
+                sc_toolbar_render(tb);
+                return true;
+            }
+            break;
+        }
         case SDL_EVENT_MOUSE_MOTION: {
             SDL_WindowID wid = event->motion.windowID;
             if (wid == opacity_id && tb->opacity_dragging) {
-                float t = (event->motion.x - 12) / (float) (SC_TB_OPACITY_W - 24);
+                int ww, wh;
+                SDL_GetWindowSize(tb->opacity_window, &ww, &wh);
+                (void) wh;
+                float track_w = (float) ww - 52;
+                if (track_w < 1) {
+                    track_w = 1;
+                }
+                float t = (event->motion.x - 12) / track_w;
                 if (t < 0) t = 0;
                 if (t > 1) t = 1;
                 tb->opacity = 0.2f + t * 0.8f;
@@ -1250,7 +2015,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 return true;
             }
             if (wid != tb_id) {
-                return wid == opacity_id || wid == info_id;
+                return wid == opacity_id || wid == info_id
+                    || wid == settings_id;
             }
             int tw, th;
             SDL_GetWindowSize(tb->window, &tw, &th);
@@ -1269,8 +2035,14 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             }
             SDL_WindowID wid = event->button.windowID;
             if (wid == opacity_id) {
-                float t = (event->button.x - 12)
-                        / (float) (SC_TB_OPACITY_W - 24);
+                int ww, wh;
+                SDL_GetWindowSize(tb->opacity_window, &ww, &wh);
+                (void) wh;
+                float track_w = (float) ww - 52;
+                if (track_w < 1) {
+                    track_w = 1;
+                }
+                float t = (event->button.x - 12) / track_w;
                 if (t < 0) t = 0;
                 if (t > 1) t = 1;
                 tb->opacity = 0.2f + t * 0.8f;
@@ -1282,13 +2054,35 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             if (wid == info_id) {
                 return true;
             }
-            if (wid != tb_id) {
-                // Click outside closes popups
-                if (tb->show_opacity_slider || tb->show_info_panel) {
-                    close_opacity_popup(tb);
-                    close_info_popup(tb);
-                    sc_toolbar_render(tb);
+            if (wid == settings_id) {
+                float x = event->button.x;
+                float y = event->button.y;
+                SDL_FRect field = settings_title_field_rect();
+                field.w = SC_TB_SETTINGS_W - 32;
+                if (x >= field.x && x < field.x + field.w
+                        && y >= field.y && y < field.y + field.h) {
+                    start_title_editing(tb);
+                    render_settings_popup(tb);
+                    return true;
                 }
+                // Click outside the field ends editing
+                if (tb->title_editing) {
+                    stop_title_editing(tb);
+                }
+                for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
+                    SDL_FRect ir = settings_icon_rect(i);
+                    if (x >= ir.x && x < ir.x + ir.w
+                            && y >= ir.y && y < ir.y + ir.h) {
+                        apply_phone_icon(tb, i);
+                        render_settings_popup(tb);
+                        return true;
+                    }
+                }
+                render_settings_popup(tb);
+                return true;
+            }
+            if (wid != tb_id) {
+                // Independent popups stay open until closed explicitly
                 return false;
             }
             int tw, th;
@@ -1303,13 +2097,24 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             if (event->button.button != SDL_BUTTON_LEFT) {
                 return false;
             }
+            SDL_WindowID wid = event->button.windowID;
+            // Never swallow mouse-up for the phone window — that leaves a
+            // stuck finger and the content keeps following the cursor.
+            if (tb->screen && tb->screen->window
+                    && wid == SDL_GetWindowID(tb->screen->window)) {
+                tb->opacity_dragging = false;
+                tb->pressed_index = -1;
+                return false;
+            }
             if (tb->opacity_dragging) {
                 tb->opacity_dragging = false;
+                return wid == opacity_id || wid == tb_id;
+            }
+            if (wid == opacity_id || wid == info_id || wid == settings_id) {
                 return true;
             }
-            SDL_WindowID wid = event->button.windowID;
             if (wid != tb_id) {
-                return wid == opacity_id || wid == info_id;
+                return false;
             }
             int pressed = tb->pressed_index;
             tb->pressed_index = -1;

@@ -11,7 +11,9 @@
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 48
-#define SC_TOOLBAR_BTN_COUNT 15
+#define SC_TOOLBAR_BTN_COUNT 17
+#define SC_PHONE_ICON_COUNT 7
+#define SC_TITLE_MAX 128
 
 struct sc_screen;
 
@@ -30,6 +32,14 @@ struct sc_device_info {
     bool valid;
 };
 
+enum sc_edge_side {
+    SC_EDGE_NONE = 0,
+    SC_EDGE_LEFT,
+    SC_EDGE_RIGHT,
+    SC_EDGE_TOP,
+    SC_EDGE_BOTTOM,
+};
+
 struct sc_toolbar {
     struct sc_screen *screen;
     struct sc_controller *controller;
@@ -39,17 +49,25 @@ struct sc_toolbar {
     bool always_on_top;
     bool privacy_mode;
     bool recording;
+    bool edge_auto_hide;
+    bool edge_hidden;
     bool show_opacity_slider;
     bool show_info_panel;
+    bool show_settings_panel;
     bool opacity_dragging;
+    bool title_editing;
 
     float opacity; // 0.2 .. 1.0
     int hover_index; // -1 if none
     int pressed_index; // -1 if none
+    int selected_phone_icon; // index into phone icons
 
     sc_pid record_pid;
 
     struct sc_device_info info;
+
+    char custom_title[SC_TITLE_MAX];
+    char title_draft[SC_TITLE_MAX];
 
     void *font; // TTF_Font*
     bool font_owned;
@@ -58,12 +76,23 @@ struct sc_toolbar {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Texture *icons[SC_TOOLBAR_BTN_COUNT];
+    SDL_Texture *phone_icon_tex[SC_PHONE_ICON_COUNT];
 
     // Optional popups (owned)
     SDL_Window *opacity_window;
     SDL_Renderer *opacity_renderer;
     SDL_Window *info_window;
     SDL_Renderer *info_renderer;
+    SDL_Window *settings_window;
+    SDL_Renderer *settings_renderer;
+
+    // Edge auto-hide state
+    enum sc_edge_side hide_edge;
+    int saved_x;
+    int saved_y;
+    int saved_w;
+    int saved_h;
+    uint32_t hide_after_ms; // timestamp after which we may hide
 };
 
 struct sc_toolbar_params {
@@ -91,6 +120,10 @@ sc_toolbar_sync(struct sc_toolbar *tb);
 // Draw the toolbar (and open popups)
 void
 sc_toolbar_render(struct sc_toolbar *tb);
+
+// Periodic update for edge auto-hide (mouse near edge to restore)
+void
+sc_toolbar_tick(struct sc_toolbar *tb);
 
 // Return true if the event was consumed by the toolbar / its popups
 bool
