@@ -1238,9 +1238,13 @@ open_screenshot_toast(struct sc_toolbar *tb, const char *path) {
     if (!path || !path[0]) {
         return;
     }
+    // Copy first: callers may pass tb->toast_path, and close_toast() clears it.
+    char path_copy[SC_TOAST_PATH_MAX];
+    snprintf(path_copy, sizeof(path_copy), "%s", path);
+
     close_toast(tb);
 
-    snprintf(tb->toast_path, sizeof(tb->toast_path), "%s", path);
+    snprintf(tb->toast_path, sizeof(tb->toast_path), "%s", path_copy);
     tb->show_toast = true;
     tb->toast_pinned = false;
     tb->toast_hide_at_ms =
