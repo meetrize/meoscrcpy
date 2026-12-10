@@ -508,6 +508,8 @@ input, select, .form-card textarea {
 let lastLogTs = 0, confirmId = null, profiles = [], prompts = [], editingProfileId = '';
 let wasRunning = false, currentTask = '', runSteps = [];
 let screenControlOn = true, screenBusy = false, drag = null;
+let screenDirectBase = '', screenDirectToken = '', screenPreferDirect = true;
+let frameSeq = 0, frameStreamOn = false, frameStreamGen = 0;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -775,16 +777,74 @@ function showRipple(ev) {
   screenRipple.style.top=(ev.clientY-wrap.top)+'px';
   screenRipple.classList.remove('show'); void screenRipple.offsetWidth; screenRipple.classList.add('show');
 }
+function applyScreenBlob(blob) {
+  const url=URL.createObjectURL(blob); const old=screenImg.dataset.url;
+  screenImg.onload=()=>{ if(old) URL.revokeObjectURL(old); screenPlaceholder.style.display='none'; screenImg.classList.toggle('disabled', !screenControlOn); if(!leftUserSized) fitLeftToPhoneHeight(); };
+  screenImg.dataset.url=url; screenImg.src=url;
+}
+async function fetchScreenFrame({waitNew=false, timeoutMs=800}={}) {
+  const headers = {};
+  let url;
+  if (screenPreferDirect && screenDirectBase) {
+    url = `${screenDirectBase}/v1/frame.jpg?wait_new=${waitNew?1:0}&since_seq=${frameSeq}&timeout_ms=${timeoutMs}`;
+    if (screenDirectToken) headers['Authorization'] = 'Bearer '+screenDirectToken;
+  } else {
+    url = `/api/screen.jpg?wait_new=${waitNew?1:0}&since_seq=${frameSeq}&timeout_ms=${timeoutMs}&t=${Date.now()}`;
+  }
+  const r = await fetch(url, {cache:'no-store', headers});
+  if (!r.ok) throw new Error('frame '+r.status);
+  const seq = Number(r.headers.get('X-Frame-Seq') || 0);
+  if (seq > 0) frameSeq = seq;
+  return r.blob();
+}
 async function refreshScreen() {
   if (screenBusy) return; screenBusy=true;
   try {
-    const r=await fetch('/api/screen.jpg?t='+Date.now(), {cache:'no-store'});
-    if (!r.ok) { screenPlaceholder.style.display='grid'; screenPlaceholder.textContent='暂无画面'; screenImg.classList.add('disabled'); return; }
-    const blob=await r.blob(); const url=URL.createObjectURL(blob); const old=screenImg.dataset.url;
-    screenImg.onload=()=>{ if(old) URL.revokeObjectURL(old); screenPlaceholder.style.display='none'; screenImg.classList.toggle('disabled', !screenControlOn); if(!leftUserSized) fitLeftToPhoneHeight(); };
-    screenImg.dataset.url=url; screenImg.src=url;
-  } catch(e) { screenPlaceholder.style.display='grid'; screenPlaceholder.textContent='画面获取失败'; }
-  finally { screenBusy=false; }
+    const blob = await fetchScreenFrame({waitNew:false, timeoutMs:800});
+    applyScreenBlob(blob);
+  } catch(e) {
+    if (screenPreferDirect && screenDirectBase) {
+      try {
+        screenPreferDirect = false;
+        const blob = await fetchScreenFrame({waitNew:false, timeoutMs:800});
+        applyScreenBlob(blob);
+        return;
+      } catch (_) {}
+    }
+    screenPlaceholder.style.display='grid'; screenPlaceholder.textContent='画面获取失败';
+  } finally { screenBusy=false; }
+}
+async function frameStreamLoop(gen) {
+  while (frameStreamOn && gen === frameStreamGen) {
+    try {
+      const blob = await fetchScreenFrame({waitNew:true, timeoutMs:2500});
+      if (!frameStreamOn || gen !== frameStreamGen) break;
+      applyScreenBlob(blob);
+    } catch (e) {
+      if (!frameStreamOn || gen !== frameStreamGen) break;
+      // Brief backoff then retry; fall back to proxy if direct fails repeatedly.
+      await new Promise(r => setTimeout(r, 80));
+    }
+  }
+}
+function startFrameStream() {
+  frameStreamOn = true;
+  frameStreamGen += 1;
+  frameStreamLoop(frameStreamGen);
+}
+function stopFrameStream() {
+  frameStreamOn = false;
+  frameStreamGen += 1;
+}
+async function loadScreenConfig() {
+  try {
+    const r = await api('/api/screen/config');
+    if (r && r.ok) {
+      screenDirectBase = (r.direct_base || '').replace(/\/$/, '');
+      screenDirectToken = r.token || '';
+      screenPreferDirect = !!r.prefer_direct && !!screenDirectBase;
+    }
+  } catch (_) {}
 }
 chkBtn.onclick = () => {
   screenControlOn = !screenControlOn;
@@ -807,28 +867,48 @@ function blockBrowserSelect(ev) {
 document.getElementById('screenCol').addEventListener('selectstart', blockBrowserSelect);
 
 async function sendTouch(action, x, y) {
+  const body = JSON.stringify({action, x, y});
   try {
+    if (screenPreferDirect && screenDirectBase) {
+      const headers = {'Content-Type':'application/json; charset=utf-8'};
+      if (screenDirectToken) headers['Authorization'] = 'Bearer '+screenDirectToken;
+      const r = await fetch(`${screenDirectBase}/v1/input/touch`, {method:'POST', headers, body});
+      if (!r.ok) throw new Error('touch '+r.status);
+      return await r.json();
+    }
     return await api('/api/screen/touch', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({action, x, y}),
+      body,
     });
   } catch (e) {
+    if (screenPreferDirect && screenDirectBase) {
+      screenPreferDirect = false;
+      try {
+        return await api('/api/screen/touch', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body,
+        });
+      } catch (e2) {
+        return {ok:false, error:String(e2)};
+      }
+    }
     return {ok:false, error:String(e)};
   }
 }
-function setScreenPollFast(on) {
-  if (window.__screenPoll) clearInterval(window.__screenPoll);
-  window.__screenPoll = setInterval(refreshScreen, on ? 120 : 700);
+// Coalesce move events: only keep latest pending point (like skipping frames).
+let touchMoveInFlight = false, touchPendingMove = null, touchDownChain = Promise.resolve();
+async function flushTouchMoves(state) {
+  while (state && state.down && touchPendingMove) {
+    const m = touchPendingMove; touchPendingMove = null;
+    touchMoveInFlight = true;
+    try { await sendTouch('move', m.x, m.y); }
+    finally { touchMoveInFlight = false; }
+  }
 }
 screenImg.addEventListener('mousemove', (ev) => {
   const p=mapPointerToFrame(ev, !!drag);
   screenCoords.textContent = p ? (p.x+','+p.y) : '—';
 });
-function enqueueTouch(state, fn) {
-  state.chain = (state.chain || Promise.resolve()).then(fn).catch(() => {});
-  return state.chain;
-}
 screenImg.addEventListener('pointerdown', (ev) => {
   if (!screenControlOn) return;
   // Ignore right/middle click — right-click is handled as Back.
@@ -838,12 +918,11 @@ screenImg.addEventListener('pointerdown', (ev) => {
   const p=mapPointerToFrame(ev); if (!p) return;
   screenImg.setPointerCapture(ev.pointerId);
   screenWrap.classList.add('dragging');
-  setScreenPollFast(true);
-  drag={x:p.x,y:p.y,lastX:p.x,lastY:p.y,pointerId:ev.pointerId, t0: performance.now(), moved:false, down:true, lastMoveAt:0, chain:Promise.resolve()};
-  enqueueTouch(drag, async () => {
-    const r = await sendTouch('down', p.x, p.y);
+  drag={x:p.x,y:p.y,lastX:p.x,lastY:p.y,pointerId:ev.pointerId, t0: performance.now(), moved:false, down:true};
+  touchPendingMove = null;
+  touchDownChain = sendTouch('down', p.x, p.y).then((r) => {
     if (!r.ok) toast('触控失败：'+(r.error||''));
-  });
+  }).catch(() => {});
 });
 screenImg.addEventListener('pointermove', (ev) => {
   if (!drag || ev.pointerId !== drag.pointerId) return;
@@ -853,17 +932,15 @@ screenImg.addEventListener('pointermove', (ev) => {
   if (!p) return;
   if (Math.hypot(p.x-drag.x, p.y-drag.y) >= 8) drag.moved = true;
   drag.lastX = p.x; drag.lastY = p.y;
-  const now = performance.now();
-  // Throttle move injects so we stay responsive without flooding HTTP.
-  if (!drag.moved || (now - drag.lastMoveAt) < 16) return;
-  drag.lastMoveAt = now;
+  if (!drag.moved) return;
+  touchPendingMove = {x:p.x, y:p.y};
   const state = drag;
-  const x = p.x, y = p.y;
-  enqueueTouch(state, () => sendTouch('move', x, y));
+  if (!touchMoveInFlight) {
+    touchDownChain.then(() => flushTouchMoves(state));
+  }
 });
 screenImg.addEventListener('pointerup', (ev) => {
   screenWrap.classList.remove('dragging');
-  setScreenPollFast(false);
   if (!screenControlOn || !drag) return;
   if (ev.button !== 0) { drag=null; return; }
   ev.preventDefault();
@@ -871,19 +948,26 @@ screenImg.addEventListener('pointerup', (ev) => {
   const start=drag; drag=null;
   const p=mapPointerToFrame(ev, true) || {x:start.lastX, y:start.lastY};
   showRipple(ev);
-  enqueueTouch(start, async () => {
+  const finish = async () => {
+    await touchDownChain;
+    if (touchPendingMove) {
+      const m = touchPendingMove; touchPendingMove = null;
+      await sendTouch('move', m.x, m.y);
+    }
     const r = await sendTouch('up', p.x, p.y);
     if (!r.ok) toast('触控失败：'+(r.error||''));
     else if (!start.moved) toast('点击 '+p.x+','+p.y);
-    setTimeout(refreshScreen, 80);
-  });
+  };
+  finish().catch(() => {});
 });
 screenImg.addEventListener('pointercancel', () => {
   const cur = drag;
   drag = null;
   screenWrap.classList.remove('dragging');
-  setScreenPollFast(false);
-  if (cur && cur.down) enqueueTouch(cur, () => sendTouch('cancel', cur.lastX, cur.lastY));
+  touchPendingMove = null;
+  if (cur && cur.down) {
+    touchDownChain.then(() => sendTouch('cancel', cur.lastX, cur.lastY)).catch(() => {});
+  }
 });
 async function screenBack() {
   const r = await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
@@ -939,7 +1023,7 @@ async function onScreenContextMenu(ev) {
   const cur = drag;
   drag = null;
   screenWrap.classList.remove('dragging');
-  setScreenPollFast(false);
+  touchPendingMove = null;
   clearDomSelection();
   if (cur && cur.down) await sendTouch('cancel', cur.lastX, cur.lastY);
   if (!screenControlOn) return;
@@ -1085,7 +1169,7 @@ async function loadSkills() {
 loadPrompts(); loadProfiles(); loadSkills();
 setInterval(refresh, 800); refresh();
 fitLeftToPhoneHeight();
-refreshScreen(); setScreenPollFast(false);
+loadScreenConfig().then(() => { refreshScreen(); startFrameStream(); });
 </script>
 </body>
 </html>
@@ -1107,7 +1191,8 @@ def make_handler(
     save_prompt: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
     list_skills: Callable[[], dict[str, Any]] | None = None,
-    get_screen_jpeg: Callable[[], bytes | None] | None = None,
+    get_screen_jpeg: Callable[..., Any] | None = None,
+    get_screen_config: Callable[[], dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
@@ -1171,19 +1256,63 @@ def make_handler(
                 ctype = mimetypes.guess_type(name)[0] or "image/png"
                 self._bytes(200, data, ctype)
                 return
+            if path == "/api/screen/config":
+                if get_screen_config is None:
+                    self._json(200, {"ok": True, "direct_base": "", "prefer_direct": False})
+                    return
+                self._json(200, get_screen_config())
+                return
             if path == "/api/screen.jpg":
                 if get_screen_jpeg is None:
                     self._json(501, {"ok": False, "error": "screen unavailable"})
                     return
+                qs = urlparse(self.path).query
+                params: dict[str, str] = {}
+                for part in qs.split("&"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        params[k] = v
+                wait_new = params.get("wait_new", "0") in ("1", "true", "yes")
                 try:
-                    jpeg = get_screen_jpeg()
+                    since_seq = int(params.get("since_seq") or 0)
+                except ValueError:
+                    since_seq = 0
+                try:
+                    timeout_ms = int(params.get("timeout_ms") or (2000 if wait_new else 800))
+                except ValueError:
+                    timeout_ms = 2000 if wait_new else 800
+                try:
+                    result = get_screen_jpeg(
+                        wait_new=wait_new, since_seq=since_seq, timeout_ms=timeout_ms
+                    )
+                except TypeError:
+                    try:
+                        result = get_screen_jpeg()
+                    except Exception as e:
+                        self._json(502, {"ok": False, "error": str(e)})
+                        return
                 except Exception as e:
                     self._json(502, {"ok": False, "error": str(e)})
                     return
+                meta: dict[str, Any] = {}
+                jpeg = result
+                if isinstance(result, tuple):
+                    jpeg, meta = result[0], (result[1] or {})
                 if not jpeg:
                     self._json(503, {"ok": False, "error": "no frame"})
                     return
-                self._bytes(200, jpeg, "image/jpeg")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpeg)))
+                self.send_header("Cache-Control", "no-store")
+                if meta.get("seq"):
+                    self.send_header("X-Frame-Seq", str(meta.get("seq")))
+                if meta.get("width"):
+                    self.send_header("X-Frame-Width", str(meta.get("width")))
+                if meta.get("height"):
+                    self.send_header("X-Frame-Height", str(meta.get("height")))
+                self.end_headers()
+                self.wfile.write(jpeg)
                 return
             if path == "/api/status":
                 self._json(
@@ -1355,7 +1484,8 @@ def serve_webui(
     save_prompt: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
     list_skills: Callable[[], dict[str, Any]] | None = None,
-    get_screen_jpeg: Callable[[], bytes | None] | None = None,
+    get_screen_jpeg: Callable[..., Any] | None = None,
+    get_screen_config: Callable[[], dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     handler = make_handler(
@@ -1374,6 +1504,7 @@ def serve_webui(
         delete_prompt=delete_prompt,
         list_skills=list_skills,
         get_screen_jpeg=get_screen_jpeg,
+        get_screen_config=get_screen_config,
         screen_action=screen_action,
     )
 

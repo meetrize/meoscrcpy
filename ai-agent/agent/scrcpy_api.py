@@ -45,12 +45,12 @@ class ScrcpyApi:
         r.raise_for_status()
         return r.json()
 
-    def frame_jpeg(
+    def fetch_frame(
         self,
         wait_new: bool = False,
         since_seq: int = 0,
         timeout_ms: int = 5000,
-    ) -> bytes:
+    ) -> tuple[bytes, dict[str, Any]]:
         params = {
             "wait_new": "1" if wait_new else "0",
             "since_seq": str(since_seq),
@@ -63,7 +63,24 @@ class ScrcpyApi:
             timeout=max(self.timeout, timeout_ms / 1000 + 1),
         )
         r.raise_for_status()
-        return r.content
+        meta = {
+            "seq": int(r.headers.get("X-Frame-Seq") or 0),
+            "width": int(r.headers.get("X-Frame-Width") or 0),
+            "height": int(r.headers.get("X-Frame-Height") or 0),
+            "ts": r.headers.get("X-Frame-Ts") or "",
+        }
+        return r.content, meta
+
+    def frame_jpeg(
+        self,
+        wait_new: bool = False,
+        since_seq: int = 0,
+        timeout_ms: int = 5000,
+    ) -> bytes:
+        data, _meta = self.fetch_frame(
+            wait_new=wait_new, since_seq=since_seq, timeout_ms=timeout_ms
+        )
+        return data
 
     def tap(self, x: int, y: int, duration_ms: int = 0) -> dict[str, Any]:
         return self._post_json(

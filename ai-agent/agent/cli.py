@@ -388,11 +388,31 @@ def main(argv: list[str] | None = None) -> int:
 
             return public_skills_list()
 
-        def get_screen_jpeg():
+        def get_screen_jpeg(
+            wait_new: bool = False, since_seq: int = 0, timeout_ms: int = 800
+        ):
             try:
-                return backend.frame_jpeg()
+                if hasattr(backend, "fetch_frame"):
+                    data, meta = backend.fetch_frame(
+                        wait_new=wait_new,
+                        since_seq=since_seq,
+                        timeout_ms=timeout_ms,
+                    )
+                    return data, meta
+                return backend.frame_jpeg(), {}
             except Exception:
-                return None
+                return None, {}
+
+        def get_screen_config():
+            return {
+                "ok": True,
+                "direct_base": str(cfg.get("scrcpy", {}).get("base_url") or "").rstrip(
+                    "/"
+                ),
+                "token": str(cfg.get("scrcpy", {}).get("token") or ""),
+                # Browser talks to scrcpy AI API directly when possible (lower latency).
+                "prefer_direct": True,
+            }
 
         def screen_action(action: str, body: dict):
             try:
@@ -457,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             delete_prompt=delete_prompt,
             list_skills=list_skills,
             get_screen_jpeg=get_screen_jpeg,
+            get_screen_config=get_screen_config,
             screen_action=screen_action,
         )
         # Flush immediately so open_ui.sh can detect readiness.
