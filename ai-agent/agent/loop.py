@@ -292,7 +292,17 @@ def run_task(
     )
 
     history: list[str] = []
+    goal_labels = _extract_task_labels(task)
+    completed_labels: set[str] = set()
+    last_action_key = ""
+    repeat_count = 0
     consecutive_errors = 0
+    _emit(
+        session,
+        "info",
+        f"task goals: {goal_labels}" if goal_labels else "task goals: (none parsed)",
+    )
+
     for step in range(1, max_steps + 1):
         if session and session.should_stop():
             _emit(session, "warn", "stopped by user")
@@ -300,6 +310,18 @@ def run_task(
         if session and not session.wait_if_paused():
             _emit(session, "warn", "stopped while paused")
             return False
+
+        # All parsed goals already tapped → finish without more VLM spend
+        if goal_labels and all(g in completed_labels for g in goal_labels):
+            _emit(session, "info", "all task goals completed → done")
+            return True
+        if goal_labels and goal_labels[-1] in completed_labels:
+            _emit(
+                session,
+                "info",
+                f"final goal already tapped: {goal_labels[-1]!r} → done",
+            )
+            return True
 
         _emit(session, "info", f"[step {step}] capturing frame + tree…")
         try:
@@ -354,10 +376,16 @@ def run_task(
             _emit(session, "error", f"safety block: {pkg_dec.reason}")
             return False
 
-        # Heuristic: if task quotes a label and tree can find it, short-circuit
+        # Heuristic: advance to the next unfinished goal label only
         action: Optional[dict[str, Any]] = None
         if mode in ("hybrid", "tree") and tree is not None:
-            action = _try_heuristic_tap(task, locator, frame)
+            action = _try_heuristic_tap(
+                task,
+                locator,
+                frame,
+                completed_labels=completed_labels,
+                goal_labels=goal_labels,
+            )
 
         if action is None and mode == "tree":
             _emit(session, "warn", "tree-only mode and no heuristic match; stopping")
@@ -386,6 +414,30 @@ def run_task(
                     return False
                 time.sleep(1.0)
                 continue
+
+        action_key = _action_fingerprint(action)
+        if action_key and action_key == last_action_key:
+            repeat_count += 1
+        else:
+            repeat_count = 1
+            last_action_key = action_key
+        if repeat_count >= 2:
+            # Same tap looping (e.g. title still matches after open) → treat as done
+            if goal_labels and goal_labels[-1] in completed_labels:
+                _emit(session, "info", "repeated action after final goal → done")
+                return True
+            if str(action.get("reason") or "").startswith("heuristic:"):
+                label = _selector_label(action)
+                if label:
+                    completed_labels.add(label)
+                _emit(
+                    session,
+                    "info",
+                    f"heuristic stuck on {label or action_key!r} → done",
+                )
+                return True
+            _emit(session, "warn", f"repeated action {repeat_count}x; forcing done")
+            return True
 
         (out / f"step-{step:02d}.json").write_text(
             json.dumps(action, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -442,6 +494,23 @@ def run_task(
         history.append(summary)
         _emit(session, "info", f"[step {step}] did {summary}")
 
+        label = _selector_label(action)
+        if label:
+            for g in goal_labels:
+                if g == label or g in label or label in g:
+                    completed_labels.add(g)
+            # Also mark exact selector text as completed for anti-loop
+            completed_labels.add(label)
+
+        # Final quoted/click target successfully tapped → stop immediately
+        if goal_labels and goal_labels[-1] in completed_labels:
+            _emit(
+                session,
+                "info",
+                f"final goal tapped: {goal_labels[-1]!r} → done",
+            )
+            return True
+
         if wait_stable:
             def _sig() -> str:
                 t = locator.dump_tree()
@@ -465,20 +534,70 @@ def run_task(
     return False
 
 
+def _extract_task_labels(task: str) -> list[str]:
+    """Ordered UI labels mentioned in the task (quoted first, then 打开/点击…)."""
+    labels: list[str] = []
+    for c in re.findall(r"[「\"'“](.+?)[」\"'”]", task):
+        c = c.strip()
+        if c and c not in labels:
+            labels.append(c)
+    for m in re.finditer(
+        r"(?:打开|点击|进入|选择|搜索)\s*[「\"'“]?([A-Za-z0-9_\-\u4e00-\u9fff]{1,40})",
+        task,
+    ):
+        c = m.group(1).strip()
+        if c and c not in labels:
+            labels.append(c)
+    # Prefer a natural order: open-app first, then quoted targets.
+    # If both "打开X" and quoted Y exist, put open labels before final click.
+    opens = [x for x in labels if x in task and f"打开{x}" in task.replace(" ", "")]
+    quoted = [x for x in re.findall(r"[「\"'“](.+?)[」\"'”]", task)]
+    ordered: list[str] = []
+    for x in opens + quoted + labels:
+        x = x.strip()
+        if x and x not in ordered:
+            ordered.append(x)
+    return ordered
+
+
+def _selector_label(action: dict[str, Any]) -> str:
+    sel = action.get("selector") or {}
+    if isinstance(sel, dict):
+        for k in ("text", "textContains", "description"):
+            v = str(sel.get(k) or "").strip()
+            if v:
+                return v
+    return str(action.get("text") or "").strip()
+
+
+def _action_fingerprint(action: dict[str, Any]) -> str:
+    name = (action.get("action") or "").lower()
+    label = _selector_label(action)
+    if label:
+        return f"{name}:{label}"
+    return (
+        f"{name}:{action.get('x')},{action.get('y')}:"
+        f"{action.get('x2')},{action.get('y2')}:{action.get('text')}"
+    )
+
+
 def _try_heuristic_tap(
-    task: str, locator: Locator, frame_bytes: bytes
+    task: str,
+    locator: Locator,
+    frame_bytes: bytes,
+    *,
+    completed_labels: set[str] | None = None,
+    goal_labels: list[str] | None = None,
 ) -> Optional[dict[str, Any]]:
-    """If the task contains a clear quoted/Chinese label, try tree/OCR directly."""
-    # Quoted segments
-    candidates: list[str] = re.findall(r"[「\"'“](.+?)[」\"'”]", task)
-    # Simple pattern: 打开/点击/进入 XXX
-    m = re.search(r"(?:打开|点击|进入|选择|搜索)\s*([A-Za-z0-9_\u4e00-\u9fff]{1,20})", task)
-    if m:
-        candidates.append(m.group(1))
+    """Tap the next unfinished goal label via tree/OCR (never re-tap completed ones)."""
+    completed = completed_labels or set()
+    candidates = list(goal_labels or []) or _extract_task_labels(task)
 
     for c in candidates:
         c = c.strip()
         if len(c) < 1:
+            continue
+        if c in completed or any(c in done or done in c for done in completed):
             continue
         found = locator.locate_selector(
             {"textContains": c}, frame_bytes=frame_bytes
@@ -491,5 +610,6 @@ def _try_heuristic_tap(
                 "y": found.y,
                 "selector": {"textContains": c},
                 "reason": f"heuristic:{found.source}",
+                "goal_label": c,
             }
     return None

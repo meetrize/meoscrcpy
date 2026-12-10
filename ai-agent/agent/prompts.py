@@ -30,6 +30,8 @@ Rules:
   screenshot pixel coordinates (origin top-left).
 - For typing, set action=type and text=...
 - Prefer the smallest number of steps. Use done when the task is complete.
+- If Recent actions already show the final requested click/open succeeded, reply
+  {"action":"done","reason":"..."} immediately — do not tap the same control again.
 - Use ask_user for login, captcha, payment, or destructive confirms.
 """
 

@@ -15,6 +15,7 @@ from .perceive.tree import TreeClient
 from .scrcpy_api import ScrcpyApi
 from .session import AgentSession
 from .text_input import type_text
+from . import ui_store
 from .vlm_probe import probe_vlm
 from .webui import serve_webui
 
@@ -248,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
         host = args.host or cfg.get("webui", {}).get("host") or "127.0.0.1"
         port = int(args.port or cfg.get("webui", {}).get("port") or 8765)
         session = AgentSession()
+        # Seed multi-profile store from current vlm, then sync active into cfg.
+        ui_store.ensure_seeded_from_vlm(cfg)
+        ui_store.apply_active_profile(cfg)
         # Never block UI bind on a slow /v1/status probe.
         serial = (cfg["agent"].get("serial") or "").strip() or None
 
@@ -266,11 +270,19 @@ def main(argv: list[str] | None = None) -> int:
                 if old is not None:
                     backend.timeout = old
 
+        def _persist_active_vlm():
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+
         def start_task(task: str):
             task = (task or "").strip()
             if not task:
                 return {"ok": False, "error": "empty task"}
             task_serial = serial or _serial(cfg, backend)
+            # Always use currently selected profile.
+            ui_store.apply_active_profile(cfg)
 
             def target():
                 ok = run_task(
@@ -287,34 +299,39 @@ def main(argv: list[str] | None = None) -> int:
             return {"ok": True}
 
         def get_vlm():
+            ui_store.apply_active_profile(cfg)
             return public_vlm(cfg)
 
         def set_vlm(body: dict):
-            vlm = cfg.setdefault("vlm", {})
-            if "api_base" in body and str(body.get("api_base") or "").strip():
-                vlm["api_base"] = str(body["api_base"]).strip().rstrip("/")
-            if "model" in body and str(body.get("model") or "").strip():
-                vlm["model"] = str(body["model"]).strip()
-            if "timeout_sec" in body:
-                try:
-                    vlm["timeout_sec"] = max(10, int(body.get("timeout_sec") or 60))
-                except (TypeError, ValueError):
-                    return {"ok": False, "error": "invalid timeout_sec"}
-            key = body.get("api_key")
-            if key is not None and str(key).strip():
-                vlm["api_key"] = str(key).strip()
-            try:
-                path = save_config(cfg)
-            except Exception as e:
-                return {"ok": False, "error": str(e)}
-            session.log("info", f"vlm config saved → {path}")
+            # Back-compat: update active profile fields.
+            store = ui_store.load_store()
+            active = store.get("active_profile_id") or ""
+            body = dict(body)
+            body["id"] = active
+            if not body.get("name"):
+                body["name"] = (cfg.get("vlm") or {}).get("model") or "默认"
+            r = ui_store.upsert_profile(body)
+            if not r.get("ok"):
+                return r
+            ui_store.apply_active_profile(cfg)
+            _persist_active_vlm()
+            session.log("info", "vlm profile updated")
             return {"ok": True, **public_vlm(cfg)}
 
         def test_vlm_fn(body: dict):
             vlm = dict(cfg.get("vlm") or {})
             api_base = str(body.get("api_base") or vlm.get("api_base") or "").strip()
             model = str(body.get("model") or vlm.get("model") or "").strip()
-            key = str(body.get("api_key") or "").strip() or str(vlm.get("api_key") or "")
+            key = str(body.get("api_key") or "").strip()
+            if not key:
+                pid = str(body.get("profile_id") or "").strip()
+                store = ui_store.load_store()
+                for p in store.get("profiles") or []:
+                    if pid and p.get("id") == pid:
+                        key = str(p.get("api_key") or "")
+                        break
+                if not key:
+                    key = str(vlm.get("api_key") or "")
             try:
                 timeout = float(body.get("timeout_sec") or vlm.get("timeout_sec") or 60)
             except (TypeError, ValueError):
@@ -326,6 +343,46 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_sec=timeout,
             )
 
+        def list_profiles():
+            return ui_store.public_profiles()
+
+        def save_profile(body: dict):
+            r = ui_store.upsert_profile(body)
+            if r.get("ok"):
+                ui_store.apply_active_profile(cfg)
+                _persist_active_vlm()
+            return r
+
+        def delete_profile(pid: str):
+            r = ui_store.delete_profile(pid)
+            if r.get("ok"):
+                ui_store.apply_active_profile(cfg)
+                _persist_active_vlm()
+            return r
+
+        def select_profile(pid: str):
+            r = ui_store.select_profile(pid)
+            if r.get("ok"):
+                ui_store.apply_active_profile(cfg)
+                _persist_active_vlm()
+                active = next(
+                    (p for p in r.get("profiles") or [] if p.get("active")), None
+                )
+                session.log(
+                    "info",
+                    f"switched AI → {(active or {}).get('name') or pid}",
+                )
+            return r
+
+        def list_prompts():
+            return ui_store.public_prompts()
+
+        def save_prompt(body: dict):
+            return ui_store.upsert_prompt(body)
+
+        def delete_prompt(tid: str):
+            return ui_store.delete_prompt(tid)
+
         serve_webui(
             host=host,
             port=port,
@@ -335,6 +392,13 @@ def main(argv: list[str] | None = None) -> int:
             get_vlm=get_vlm,
             set_vlm=set_vlm,
             test_vlm=test_vlm_fn,
+            list_profiles=list_profiles,
+            save_profile=save_profile,
+            delete_profile=delete_profile,
+            select_profile=select_profile,
+            list_prompts=list_prompts,
+            save_prompt=save_prompt,
+            delete_prompt=delete_prompt,
         )
         # Flush immediately so open_ui.sh can detect readiness.
         print(f"WebUI: http://{host}:{port}", flush=True)
