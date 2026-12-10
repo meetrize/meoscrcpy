@@ -142,24 +142,34 @@ button, input, textarea { font:inherit; }
   background:#0f172a; padding:8px; gap:8px;
   flex-direction:row !important; align-items:stretch;
   overflow:hidden;
+  user-select:none; -webkit-user-select:none;
+  -webkit-user-drag:none; -webkit-touch-callout:none;
 }
 .phone-shell {
   flex:1; min-width:0; min-height:0;
   display:flex; flex-direction:column;
   background:#111827; border-radius:18px; padding:6px;
   overflow:hidden;
+  user-select:none; -webkit-user-select:none;
 }
 .phone-screen-wrap {
   position:relative; flex:1; min-height:0; min-width:0;
   background:#020617; border-radius:12px; overflow:hidden;
   display:flex; align-items:center; justify-content:center;
+  touch-action:none;
+  user-select:none; -webkit-user-select:none;
+  cursor:grab;
 }
+.phone-screen-wrap.dragging { cursor:grabbing; }
 #screenImg {
   /* Fit entire phone frame into the panel (prefer full height). */
   max-width:100%; max-height:100%;
   width:auto; height:auto;
   object-fit:contain;
-  cursor:crosshair; user-select:none; -webkit-user-drag:none;
+  cursor:inherit;
+  user-select:none; -webkit-user-select:none;
+  -webkit-user-drag:none; pointer-events:auto;
+  -webkit-touch-callout:none;
 }
 #screenImg.disabled { cursor:not-allowed; opacity:.75; }
 #screenPlaceholder {
@@ -343,7 +353,7 @@ input, select, .form-card textarea {
   <section class="panel screen-col" id="screenCol">
     <div class="phone-shell">
       <div class="phone-screen-wrap" id="screenWrap">
-        <img id="screenImg" alt="device screen" class="disabled"/>
+        <img id="screenImg" alt="device screen" class="disabled" draggable="false"/>
         <div id="screenPlaceholder">等待设备画面…</div>
         <div id="screenRipple"></div>
       </div>
@@ -731,6 +741,21 @@ chkBtn.onclick = () => {
   chkBtn.classList.toggle('active', screenControlOn);
   screenImg.classList.toggle('disabled', !screenControlOn);
 };
+const screenWrap = document.getElementById('screenWrap');
+function clearDomSelection() {
+  const sel = window.getSelection && window.getSelection();
+  if (sel && sel.removeAllRanges) sel.removeAllRanges();
+}
+function blockBrowserSelect(ev) {
+  ev.preventDefault();
+  clearDomSelection();
+}
+['selectstart', 'dragstart'].forEach((type) => {
+  screenWrap.addEventListener(type, blockBrowserSelect);
+  screenImg.addEventListener(type, blockBrowserSelect);
+});
+document.getElementById('screenCol').addEventListener('selectstart', blockBrowserSelect);
+
 screenImg.addEventListener('mousemove', (ev) => {
   const p=mapPointerToFrame(ev);
   screenCoords.textContent = p ? (p.x+','+p.y) : '—';
@@ -739,25 +764,41 @@ screenImg.addEventListener('pointerdown', (ev) => {
   if (!screenControlOn) return;
   // Ignore right/middle click — right-click is handled as Back.
   if (ev.button !== 0) { ev.preventDefault(); return; }
+  ev.preventDefault();
+  clearDomSelection();
   const p=mapPointerToFrame(ev); if (!p) return;
   screenImg.setPointerCapture(ev.pointerId);
-  drag={x:p.x,y:p.y,pointerId:ev.pointerId};
+  screenWrap.classList.add('dragging');
+  drag={x:p.x,y:p.y,pointerId:ev.pointerId, t0: performance.now(), moved:false};
+});
+screenImg.addEventListener('pointermove', (ev) => {
+  if (!drag || ev.pointerId !== drag.pointerId) return;
+  ev.preventDefault();
+  clearDomSelection();
+  const p=mapPointerToFrame(ev);
+  if (!p) return;
+  if (Math.hypot(p.x-drag.x, p.y-drag.y) >= 8) drag.moved = true;
 });
 screenImg.addEventListener('pointerup', async (ev) => {
+  screenWrap.classList.remove('dragging');
   if (!screenControlOn || !drag) return;
   if (ev.button !== 0) { drag=null; return; }
+  ev.preventDefault();
+  clearDomSelection();
   const p=mapPointerToFrame(ev); const start=drag; drag=null; if (!p) return;
   const dist=Math.hypot(p.x-start.x,p.y-start.y); showRipple(ev);
-  if (dist<12) {
+  const elapsed = Math.max(80, Math.min(800, Math.round(performance.now() - start.t0)));
+  if (dist < 12 && !start.moved) {
     const r=await api('/api/screen/tap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x:p.x,y:p.y})});
     toast(r.ok?('点击 '+p.x+','+p.y):('失败：'+(r.error||'')));
   } else {
-    const r=await api('/api/screen/swipe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x1:start.x,y1:start.y,x2:p.x,y2:p.y,duration_ms:280})});
+    // Swipe duration follows drag time for more natural scrolling.
+    const r=await api('/api/screen/swipe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x1:start.x,y1:start.y,x2:p.x,y2:p.y,duration_ms:elapsed})});
     toast(r.ok?'已滑动':('失败：'+(r.error||'')));
   }
   setTimeout(refreshScreen,120);
 });
-screenImg.addEventListener('pointercancel', () => { drag=null; });
+screenImg.addEventListener('pointercancel', () => { drag=null; screenWrap.classList.remove('dragging'); });
 async function screenBack() {
   const r = await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   toast(r.ok ? '已返回' : ('返回失败：'+(r.error||'')));
@@ -769,14 +810,15 @@ function onScreenContextMenu(ev) {
   ev.preventDefault();
   ev.stopPropagation();
   drag = null;
+  screenWrap.classList.remove('dragging');
+  clearDomSelection();
   if (!screenControlOn) return;
   showRipple(ev);
   screenBack();
 }
-document.getElementById('screenWrap').addEventListener('contextmenu', onScreenContextMenu);
+screenWrap.addEventListener('contextmenu', onScreenContextMenu);
 screenImg.addEventListener('contextmenu', onScreenContextMenu);
 screenImg.addEventListener('auxclick', (ev) => {
-  // Some browsers fire auxclick for right button; block accidental click handling.
   if (ev.button === 2) { ev.preventDefault(); ev.stopPropagation(); }
 });
 document.getElementById('btnScreenHome').onclick = async () => { await api('/api/screen/home',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); setTimeout(refreshScreen,120); };
