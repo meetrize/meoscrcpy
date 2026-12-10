@@ -158,7 +158,7 @@ button, input, textarea { font:inherit; }
   display:flex; align-items:center; justify-content:center;
   touch-action:none;
   user-select:none; -webkit-user-select:none;
-  cursor:grab;
+  cursor:default;
 }
 .phone-screen-wrap.dragging { cursor:grabbing; }
 #screenImg {
@@ -166,11 +166,12 @@ button, input, textarea { font:inherit; }
   max-width:100%; max-height:100%;
   width:auto; height:auto;
   object-fit:contain;
-  cursor:inherit;
+  cursor:default;
   user-select:none; -webkit-user-select:none;
   -webkit-user-drag:none; pointer-events:auto;
   -webkit-touch-callout:none;
 }
+.phone-screen-wrap.dragging #screenImg { cursor:grabbing; }
 #screenImg.disabled { cursor:not-allowed; opacity:.75; }
 #screenPlaceholder {
   position:absolute; inset:0; display:grid; place-items:center;
@@ -708,15 +709,20 @@ const screenPlaceholder=document.getElementById('screenPlaceholder');
 const screenCoords=document.getElementById('screenCoords');
 const screenRipple=document.getElementById('screenRipple');
 const chkBtn=document.getElementById('chkScreenControlBtn');
-function mapPointerToFrame(ev) {
+function mapPointerToFrame(ev, clamp=false) {
   const rect=screenImg.getBoundingClientRect();
   const nw=screenImg.naturalWidth||0, nh=screenImg.naturalHeight||0;
   if (!nw||!nh||rect.width<=0||rect.height<=0) return null;
   const scale=Math.min(rect.width/nw, rect.height/nh);
   const dispW=nw*scale, dispH=nh*scale;
   const offX=(rect.width-dispW)/2, offY=(rect.height-dispH)/2;
-  const x=(ev.clientX-rect.left-offX)/scale, y=(ev.clientY-rect.top-offY)/scale;
-  if (x<0||y<0||x>nw||y>nh) return null;
+  let x=(ev.clientX-rect.left-offX)/scale, y=(ev.clientY-rect.top-offY)/scale;
+  if (clamp) {
+    x=Math.max(0, Math.min(nw-1, x));
+    y=Math.max(0, Math.min(nh-1, y));
+  } else if (x<0||y<0||x>nw||y>nh) {
+    return null;
+  }
   return {x:Math.round(x), y:Math.round(y), nw, nh};
 }
 function showRipple(ev) {
@@ -756,10 +762,29 @@ function blockBrowserSelect(ev) {
 });
 document.getElementById('screenCol').addEventListener('selectstart', blockBrowserSelect);
 
+async function sendTouch(action, x, y) {
+  try {
+    return await api('/api/screen/touch', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action, x, y}),
+    });
+  } catch (e) {
+    return {ok:false, error:String(e)};
+  }
+}
+function setScreenPollFast(on) {
+  if (window.__screenPoll) clearInterval(window.__screenPoll);
+  window.__screenPoll = setInterval(refreshScreen, on ? 120 : 700);
+}
 screenImg.addEventListener('mousemove', (ev) => {
-  const p=mapPointerToFrame(ev);
+  const p=mapPointerToFrame(ev, !!drag);
   screenCoords.textContent = p ? (p.x+','+p.y) : '—';
 });
+function enqueueTouch(state, fn) {
+  state.chain = (state.chain || Promise.resolve()).then(fn).catch(() => {});
+  return state.chain;
+}
 screenImg.addEventListener('pointerdown', (ev) => {
   if (!screenControlOn) return;
   // Ignore right/middle click — right-click is handled as Back.
@@ -769,36 +794,53 @@ screenImg.addEventListener('pointerdown', (ev) => {
   const p=mapPointerToFrame(ev); if (!p) return;
   screenImg.setPointerCapture(ev.pointerId);
   screenWrap.classList.add('dragging');
-  drag={x:p.x,y:p.y,pointerId:ev.pointerId, t0: performance.now(), moved:false};
+  setScreenPollFast(true);
+  drag={x:p.x,y:p.y,lastX:p.x,lastY:p.y,pointerId:ev.pointerId, t0: performance.now(), moved:false, down:true, lastMoveAt:0, chain:Promise.resolve()};
+  enqueueTouch(drag, async () => {
+    const r = await sendTouch('down', p.x, p.y);
+    if (!r.ok) toast('触控失败：'+(r.error||''));
+  });
 });
 screenImg.addEventListener('pointermove', (ev) => {
   if (!drag || ev.pointerId !== drag.pointerId) return;
   ev.preventDefault();
   clearDomSelection();
-  const p=mapPointerToFrame(ev);
+  const p=mapPointerToFrame(ev, true);
   if (!p) return;
   if (Math.hypot(p.x-drag.x, p.y-drag.y) >= 8) drag.moved = true;
+  drag.lastX = p.x; drag.lastY = p.y;
+  const now = performance.now();
+  // Throttle move injects so we stay responsive without flooding HTTP.
+  if (!drag.moved || (now - drag.lastMoveAt) < 16) return;
+  drag.lastMoveAt = now;
+  const state = drag;
+  const x = p.x, y = p.y;
+  enqueueTouch(state, () => sendTouch('move', x, y));
 });
-screenImg.addEventListener('pointerup', async (ev) => {
+screenImg.addEventListener('pointerup', (ev) => {
   screenWrap.classList.remove('dragging');
+  setScreenPollFast(false);
   if (!screenControlOn || !drag) return;
   if (ev.button !== 0) { drag=null; return; }
   ev.preventDefault();
   clearDomSelection();
-  const p=mapPointerToFrame(ev); const start=drag; drag=null; if (!p) return;
-  const dist=Math.hypot(p.x-start.x,p.y-start.y); showRipple(ev);
-  const elapsed = Math.max(80, Math.min(800, Math.round(performance.now() - start.t0)));
-  if (dist < 12 && !start.moved) {
-    const r=await api('/api/screen/tap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x:p.x,y:p.y})});
-    toast(r.ok?('点击 '+p.x+','+p.y):('失败：'+(r.error||'')));
-  } else {
-    // Swipe duration follows drag time for more natural scrolling.
-    const r=await api('/api/screen/swipe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x1:start.x,y1:start.y,x2:p.x,y2:p.y,duration_ms:elapsed})});
-    toast(r.ok?'已滑动':('失败：'+(r.error||'')));
-  }
-  setTimeout(refreshScreen,120);
+  const start=drag; drag=null;
+  const p=mapPointerToFrame(ev, true) || {x:start.lastX, y:start.lastY};
+  showRipple(ev);
+  enqueueTouch(start, async () => {
+    const r = await sendTouch('up', p.x, p.y);
+    if (!r.ok) toast('触控失败：'+(r.error||''));
+    else if (!start.moved) toast('点击 '+p.x+','+p.y);
+    setTimeout(refreshScreen, 80);
+  });
 });
-screenImg.addEventListener('pointercancel', () => { drag=null; screenWrap.classList.remove('dragging'); });
+screenImg.addEventListener('pointercancel', () => {
+  const cur = drag;
+  drag = null;
+  screenWrap.classList.remove('dragging');
+  setScreenPollFast(false);
+  if (cur && cur.down) enqueueTouch(cur, () => sendTouch('cancel', cur.lastX, cur.lastY));
+});
 async function screenBack() {
   const r = await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   toast(r.ok ? '已返回' : ('返回失败：'+(r.error||'')));
@@ -806,12 +848,15 @@ async function screenBack() {
 }
 document.getElementById('btnScreenBack').onclick = () => screenBack();
 // Right-click on phone screen = Back (no browser menu, no tap)
-function onScreenContextMenu(ev) {
+async function onScreenContextMenu(ev) {
   ev.preventDefault();
   ev.stopPropagation();
+  const cur = drag;
   drag = null;
   screenWrap.classList.remove('dragging');
+  setScreenPollFast(false);
   clearDomSelection();
+  if (cur && cur.down) await sendTouch('cancel', cur.lastX, cur.lastY);
   if (!screenControlOn) return;
   showRipple(ev);
   screenBack();
@@ -880,7 +925,7 @@ window.addEventListener('resize', () => {
 loadPrompts(); loadProfiles();
 setInterval(refresh, 800); refresh();
 fitLeftToPhoneHeight();
-refreshScreen(); setInterval(refreshScreen, 700);
+refreshScreen(); setScreenPollFast(false);
 </script>
 </body>
 </html>
@@ -1085,6 +1130,7 @@ def make_handler(
             if path in (
                 "/api/screen/tap",
                 "/api/screen/swipe",
+                "/api/screen/touch",
                 "/api/screen/back",
                 "/api/screen/home",
             ):

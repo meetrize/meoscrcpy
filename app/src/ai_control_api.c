@@ -542,6 +542,68 @@ handle_swipe(struct sc_ai_control_api *api, sc_socket client, const char *body) 
 }
 
 static void
+clamp_coords(struct sc_size size, int32_t *x, int32_t *y) {
+    if (*x < 0) {
+        *x = 0;
+    } else if (*x >= (int32_t) size.width) {
+        *x = (int32_t) size.width - 1;
+    }
+    if (*y < 0) {
+        *y = 0;
+    } else if (*y >= (int32_t) size.height) {
+        *y = (int32_t) size.height - 1;
+    }
+}
+
+static void
+handle_touch(struct sc_ai_control_api *api, sc_socket client, const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    struct sc_size size;
+    if (!frame_size_or_error(api, client, &size)) {
+        return;
+    }
+    char action[16];
+    double x = 0, y = 0;
+    if (!json_get_string(body, "action", action, sizeof(action))
+            || !json_get_number(body, "x", &x)
+            || !json_get_number(body, "y", &y)) {
+        send_error(client, 400, "BAD_REQUEST", "action, x, y required");
+        return;
+    }
+    enum android_motionevent_action motion;
+    float pressure;
+    if (!strcmp(action, "down")) {
+        motion = AMOTION_EVENT_ACTION_DOWN;
+        pressure = 1.f;
+    } else if (!strcmp(action, "move")) {
+        motion = AMOTION_EVENT_ACTION_MOVE;
+        pressure = 1.f;
+    } else if (!strcmp(action, "up")) {
+        motion = AMOTION_EVENT_ACTION_UP;
+        pressure = 0.f;
+    } else if (!strcmp(action, "cancel")) {
+        motion = AMOTION_EVENT_ACTION_CANCEL;
+        pressure = 0.f;
+    } else {
+        send_error(client, 400, "BAD_REQUEST",
+                   "action must be down|move|up|cancel");
+        return;
+    }
+    int32_t ix = (int32_t) x;
+    int32_t iy = (int32_t) y;
+    // Live drag often leaves the image edge; clamp instead of rejecting.
+    clamp_coords(size, &ix, &iy);
+    if (!push_touch(api, motion, ix, iy, size, pressure)) {
+        send_error(client, 503, "BUSY", "could not inject touch");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
 handle_key(struct sc_ai_control_api *api, sc_socket client, const char *body) {
     if (!api->control_enabled) {
         send_error(client, 503, "NO_CONTROL", "control disabled");
@@ -736,6 +798,8 @@ handle_client(struct sc_ai_control_api *api, sc_socket client) {
         handle_tap(api, client, body ? body : "");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/swipe")) {
         handle_swipe(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/touch")) {
+        handle_touch(api, client, body ? body : "");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/key")) {
         handle_key(api, client, body ? body : "");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/text")) {

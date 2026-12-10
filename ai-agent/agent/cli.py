@@ -405,6 +405,15 @@ def main(argv: list[str] | None = None) -> int:
                             int(body.get("duration_ms") or 280),
                         ),
                     }
+                if action == "touch":
+                    return {
+                        "ok": True,
+                        **backend.touch(
+                            str(body.get("action") or ""),
+                            int(body.get("x")),
+                            int(body.get("y")),
+                        ),
+                    }
                 if action == "back":
                     return {"ok": True, **backend.back()}
                 if action == "home":

@@ -138,6 +138,25 @@ scrcpy 客户端在启用 `--ai-api=HOST:PORT` 时，于本机提供 HTTP（及�
 
 映射：一系列 `INJECT_TOUCH_EVENT` move，或等价滚动策略（实现选定，需保证轨迹平滑）。
 
+### `POST /v1/input/touch`
+
+实时触控（按下 / 移动 / 抬起），用于 WebUI 等跟手拖拽：
+
+```json
+{
+  "action": "down",
+  "x": 540,
+  "y": 1200
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `action` | `down` / `move` / `up` / `cancel` |
+| `x`, `y` | 帧坐标；越界时钳制到边缘 |
+
+映射：单次 `INJECT_TOUCH_EVENT`。客户端应在 pointerdown→move→up 链路中连续调用。
+
 ### `POST /v1/input/key`
 
 ```json

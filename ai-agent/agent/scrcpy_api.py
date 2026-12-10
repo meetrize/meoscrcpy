@@ -83,6 +83,16 @@ class ScrcpyApi:
         r.raise_for_status()
         return r.json()
 
+    def touch(self, action: str, x: int, y: int) -> dict[str, Any]:
+        r = requests.post(
+            self._url("/v1/input/touch"),
+            headers=self._headers(),
+            json={"action": action, "x": x, "y": y},
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return r.json()
+
     def key(self, keycode: str | int) -> dict[str, Any]:
         r = requests.post(
             self._url("/v1/input/key"),
