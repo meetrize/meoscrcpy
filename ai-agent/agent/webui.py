@@ -100,6 +100,7 @@ button, input, textarea { font:inherit; }
   background:#fff; color:var(--text); display:grid; place-items:center; cursor:pointer;
 }
 .icon-btn:hover { background:var(--acc-soft); }
+.icon-btn.active { background:var(--acc-soft); color:var(--acc); border-color:#c9dbfb; }
 .icon-btn svg { width:15px; height:15px; }
 .status-group { display:inline-flex; gap:6px; }
 .status-badge {
@@ -125,15 +126,20 @@ button, input, textarea { font:inherit; }
 .main {
   flex:1; min-height:0; width:100%;
   display:grid;
-  grid-template-columns: var(--left-w, 320px) 6px minmax(0, 1fr) 300px;
+  grid-template-columns: var(--left-w, 320px) 6px minmax(0, 1fr) 6px var(--right-w, 300px);
 }
+.main.logs-hidden {
+  grid-template-columns: var(--left-w, 320px) 6px minmax(0, 1fr);
+}
+.main.logs-hidden #rightSplitter,
+.main.logs-hidden #sideCol { display:none; }
 .panel {
   min-height:0; min-width:0; background:var(--panel);
   display:flex; flex-direction:column;
 }
 .side-col { border-left:1px solid var(--line); }
 
-/* resizer between screen and chat */
+/* resizers between columns */
 .splitter {
   width:6px; cursor:col-resize; background:var(--line);
   position:relative; z-index:5;
@@ -155,13 +161,17 @@ button, input, textarea { font:inherit; }
 .phone-shell {
   flex:1; min-width:0; min-height:0;
   display:flex; flex-direction:column;
-  background:#020617; border-radius:0; padding:0;
+  background:#020617; padding:0;
+  /* Match browser window corner; skip bottom-left (window corner). */
+  border-radius:12px 12px 12px 0;
   overflow:hidden;
   user-select:none; -webkit-user-select:none;
 }
 .phone-screen-wrap {
   position:relative; flex:1; min-height:0; min-width:0;
-  background:#020617; border-radius:0; overflow:hidden;
+  background:#020617;
+  border-radius:12px 12px 12px 0;
+  overflow:hidden;
   display:flex; align-items:center; justify-content:center;
   touch-action:none;
   user-select:none; -webkit-user-select:none;
@@ -169,8 +179,8 @@ button, input, textarea { font:inherit; }
 }
 .phone-screen-wrap.dragging { cursor:grabbing; }
 #screenImg {
-  /* Prefer filling the panel height (no top/bottom letterbox). */
-  height:100%; width:auto; max-width:100%;
+  /* Fill the rounded frame; left column width is auto-fit to the phone aspect. */
+  width:100%; height:100%;
   object-fit:contain; object-position:center;
   display:block;
   cursor:default;
@@ -337,11 +347,16 @@ input, select, .form-card textarea {
   border:1px solid var(--line); border-radius:10px; padding:9px 10px; outline:none;
 }
 @media (max-width:1100px) {
-  .main { grid-template-columns: var(--left-w, 280px) 6px minmax(0,1fr); }
-  .side-col { display:none; }
+  .main {
+    grid-template-columns: var(--left-w, 280px) 6px minmax(0,1fr) 6px var(--right-w, 260px);
+  }
+  .main.logs-hidden {
+    grid-template-columns: var(--left-w, 280px) 6px minmax(0,1fr);
+  }
 }
 @media (max-width:760px) {
   .main { grid-template-columns:1fr; }
+  .main.logs-hidden { grid-template-columns:1fr; }
   .splitter { display:none; }
   .screen-col { max-height:42vh; }
 }
@@ -374,6 +389,7 @@ input, select, .form-card textarea {
     <div class="screen-rail" id="screenRail">
       <button class="rail-btn active" id="chkScreenControlBtn" title="开启/关闭网页点击控制">🖱</button>
       <button class="rail-btn" id="btnScreenRefresh" title="刷新画面">↻</button>
+      <button class="rail-btn" id="btnScreenFit" title="恢复最佳宽度">⟷</button>
       <div class="rail-sep"></div>
       <button class="rail-btn" data-tb="screenshot" title="截图"><img src="/icons/toolbar/screenshot.png" alt=""/></button>
       <button class="rail-btn" data-tb="rotate" title="旋转"><img src="/icons/toolbar/rotate.png" alt=""/></button>
@@ -389,13 +405,16 @@ input, select, .form-card textarea {
   </section>
   <div class="splitter" id="colSplitter" title="拖动调节左右宽度"></div>
 
-  <section class="panel chat-col">
+  <section class="panel chat-col" id="chatCol">
     <div class="chat-top">
       <span class="title">对话</span>
       <div class="spacer"></div>
       <button class="btn" id="btnPause" disabled>暂停</button>
       <button class="btn" id="btnResume" disabled>继续</button>
       <button class="btn danger" id="btnStop" disabled>停止</button>
+      <button class="icon-btn" id="btnToggleLogs" title="显示/隐藏日志" aria-label="显示/隐藏日志" aria-pressed="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 4h6v16h-6"/><path d="M4 4h8v16H4z"/><path d="M8 8h2M8 12h2M8 16h2"/></svg>
+      </button>
     </div>
     <div class="chat-messages" id="chatMessages">
       <div class="msg system"><div class="bubble">你好。输入任务或点选预定义提示词，我会控制手机完成操作。结束后结果会出现在这里。</div></div>
@@ -421,8 +440,13 @@ input, select, .form-card textarea {
     </div>
   </section>
 
-  <aside class="panel side-col">
-    <div class="side-card">
+  <div class="splitter" id="rightSplitter" title="拖动调节日志宽度"></div>
+  <aside class="panel side-col" id="sideCol">
+    <div class="side-card" style="flex:0 0 auto">
+      <h2>App Skills</h2>
+      <div id="skillsList" class="muted" style="font-size:12px">加载中…</div>
+    </div>
+    <div class="side-card" style="flex:1;min-height:0;display:flex;flex-direction:column">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
         <h2 style="margin:0">运行日志</h2>
         <button class="btn" id="btnClearLogs">清空</button>
@@ -885,16 +909,25 @@ async function downloadScreenshot() {
     toast('已保存截图');
   } catch (e) { toast('截图失败'); }
 }
+let notificationOpen = false;
 document.getElementById('screenRail').addEventListener('click', async (ev) => {
   const btn = ev.target.closest('[data-tb]');
   if (!btn) return;
   const act = btn.getAttribute('data-tb');
   if (act === 'screenshot') return downloadScreenshot();
   if (act === 'rotate') return screenAction('rotate');
-  if (act === 'notification') return screenAction('notification', {action:'expand'});
+  if (act === 'notification') {
+    notificationOpen = !notificationOpen;
+    btn.classList.toggle('active', notificationOpen);
+    return screenAction('notification', {action: notificationOpen ? 'expand' : 'collapse'});
+  }
   if (act === 'volume_up') return screenAction('key', {keycode:'VOLUME_UP'});
   if (act === 'volume_down') return screenAction('key', {keycode:'VOLUME_DOWN'});
   if (act === 'power') return screenAction('key', {keycode:'POWER'});
+  if (act === 'back' || act === 'home' || act === 'menu') {
+    notificationOpen = false;
+    document.querySelector('[data-tb="notification"]')?.classList.remove('active');
+  }
   if (act === 'back') return screenBack();
   if (act === 'home') return screenAction('home');
   if (act === 'menu') return screenAction('key', {keycode:'APP_SWITCH'});
@@ -919,6 +952,11 @@ screenImg.addEventListener('auxclick', (ev) => {
   if (ev.button === 2) { ev.preventDefault(); ev.stopPropagation(); }
 });
 document.getElementById('btnScreenRefresh').onclick = () => refreshScreen();
+document.getElementById('btnScreenFit').onclick = () => {
+  leftUserSized = false;
+  fitLeftToPhoneHeight();
+  toast('已恢复最佳宽度');
+};
 
 /* left/chat resizer + auto-fit phone column width to full-height screen */
 const mainLayout = document.getElementById('mainLayout');
@@ -928,16 +966,37 @@ let leftUserSized = false;
 function fitLeftToPhoneHeight() {
   if (leftUserSized || window.innerWidth <= 760) return;
   const h = mainLayout.clientHeight;
+  if (h <= 0) return;
   const rail = (document.getElementById('screenRail')?.offsetWidth) || 44;
-  const aspect = (screenImg.naturalWidth && screenImg.naturalHeight)
-    ? (screenImg.naturalWidth / screenImg.naturalHeight)
-    : (9 / 19.5);
-  // Width so the phone image can fill the full panel height.
-  let left = Math.ceil(h * aspect) + rail + 2;
+  const nw = screenImg.naturalWidth || 0;
+  const nh = screenImg.naturalHeight || 0;
+  const aspect = (nw && nh) ? (nw / nh) : (9 / 19.5);
   const maxLeft = Math.floor(window.innerWidth * 0.58);
   const minLeft = 200;
+  // Match shell aspect to the frame so object-fit:contain fills edge-to-edge
+  // (full CSS corner radii, no letterbox). floor avoids 1px overflow clip.
+  let left = Math.floor(h * aspect) + rail;
   left = Math.max(minLeft, Math.min(maxLeft, left));
   mainLayout.style.setProperty('--left-w', left + 'px');
+
+  // Correct residual subpixel letterboxing after layout.
+  requestAnimationFrame(() => {
+    if (leftUserSized) return;
+    const wrap = document.getElementById('screenWrap');
+    if (!wrap || !screenImg.naturalWidth) return;
+    const wr = wrap.getBoundingClientRect();
+    const ir = screenImg.getBoundingClientRect();
+    if (wr.width < 2 || wr.height < 2 || ir.width < 2) return;
+    const sideGap = wr.width - ir.width;
+    const vertGap = wr.height - ir.height;
+    let adjust = 0;
+    if (sideGap > 0.75) adjust = -Math.round(sideGap);
+    else if (vertGap > 0.75) adjust = Math.ceil(vertGap * aspect);
+    if (!adjust) return;
+    const cur = parseFloat(getComputedStyle(mainLayout).getPropertyValue('--left-w')) || left;
+    const next = Math.max(minLeft, Math.min(maxLeft, Math.round(cur + adjust)));
+    if (next !== Math.round(cur)) mainLayout.style.setProperty('--left-w', next + 'px');
+  });
 }
 
 splitter.addEventListener('pointerdown', (ev) => {
@@ -965,6 +1024,40 @@ splitter.addEventListener('pointerdown', (ev) => {
   window.addEventListener('pointerup', onUp);
 });
 
+const rightSplitter = document.getElementById('rightSplitter');
+const btnToggleLogs = document.getElementById('btnToggleLogs');
+function setLogsVisible(on) {
+  mainLayout.classList.toggle('logs-hidden', !on);
+  btnToggleLogs.classList.toggle('active', on);
+  btnToggleLogs.setAttribute('aria-pressed', on ? 'true' : 'false');
+  btnToggleLogs.title = on ? '隐藏日志' : '显示日志';
+}
+btnToggleLogs.onclick = () => setLogsVisible(mainLayout.classList.contains('logs-hidden'));
+rightSplitter.addEventListener('pointerdown', (ev) => {
+  if (window.innerWidth <= 760 || mainLayout.classList.contains('logs-hidden')) return;
+  rightSplitter.classList.add('dragging');
+  rightSplitter.setPointerCapture(ev.pointerId);
+  const startX = ev.clientX;
+  const startW = document.getElementById('sideCol').getBoundingClientRect().width;
+  const onMove = (e) => {
+    const dx = startX - e.clientX; // drag left → wider logs
+    let w = Math.round(startW + dx);
+    const minRight = 180;
+    const maxRight = Math.floor(window.innerWidth * 0.42);
+    w = Math.max(minRight, Math.min(maxRight, w));
+    mainLayout.style.setProperty('--right-w', w + 'px');
+  };
+  const onUp = () => {
+    rightSplitter.classList.remove('dragging');
+    rightSplitter.releasePointerCapture(ev.pointerId);
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+});
+setLogsVisible(true);
+
 const _oldScreenOnload = null;
 screenImg.addEventListener('load', () => {
   if (!leftUserSized) fitLeftToPhoneHeight();
@@ -973,7 +1066,23 @@ window.addEventListener('resize', () => {
   if (!leftUserSized) fitLeftToPhoneHeight();
 });
 
-loadPrompts(); loadProfiles();
+async function loadSkills() {
+  const box = document.getElementById('skillsList');
+  if (!box) return;
+  const r = await api('/api/skills');
+  if (!r || !r.ok) { box.textContent = '暂无 skills'; return; }
+  const items = r.skills || [];
+  if (!items.length) { box.textContent = 'skills/ 目录为空'; return; }
+  box.innerHTML = items.map(s => {
+    const pkgs = (s.packages||[]).slice(0,2).join(', ');
+    return `<div style="margin:0 0 8px;padding:8px;border:1px solid var(--line);border-radius:10px;background:#fff">
+      <div style="font-weight:600;color:var(--text)">${s.name} <span class="muted" style="font-weight:400">(${s.id})</span></div>
+      <div class="muted" style="margin-top:2px">${pkgs || 'task-match'}</div>
+      <div class="muted" style="margin-top:2px">${(s.flow||[]).slice(0,2).join(' → ') || ''}</div>
+    </div>`;
+  }).join('');
+}
+loadPrompts(); loadProfiles(); loadSkills();
 setInterval(refresh, 800); refresh();
 fitLeftToPhoneHeight();
 refreshScreen(); setScreenPollFast(false);
@@ -997,6 +1106,7 @@ def make_handler(
     list_prompts: Callable[[], dict[str, Any]] | None = None,
     save_prompt: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
+    list_skills: Callable[[], dict[str, Any]] | None = None,
     get_screen_jpeg: Callable[[], bytes | None] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ):
@@ -1113,6 +1223,12 @@ def make_handler(
                     self._json(501, {"ok": False, "error": "prompts unavailable"})
                     return
                 self._json(200, list_prompts())
+                return
+            if path == "/api/skills":
+                if list_skills is None:
+                    self._json(501, {"ok": False, "error": "skills unavailable"})
+                    return
+                self._json(200, list_skills())
                 return
             self._json(404, {"ok": False, "error": "not found"})
 
@@ -1238,6 +1354,7 @@ def serve_webui(
     list_prompts: Callable[[], dict[str, Any]] | None = None,
     save_prompt: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
+    list_skills: Callable[[], dict[str, Any]] | None = None,
     get_screen_jpeg: Callable[[], bytes | None] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
@@ -1255,6 +1372,7 @@ def serve_webui(
         list_prompts=list_prompts,
         save_prompt=save_prompt,
         delete_prompt=delete_prompt,
+        list_skills=list_skills,
         get_screen_jpeg=get_screen_jpeg,
         screen_action=screen_action,
     )

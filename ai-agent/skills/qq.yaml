@@ -1,0 +1,28 @@
+id: qq
+name: QQ
+priority: 15
+packages:
+  - com.tencent.mobileqq
+task_match:
+  - \bQQ\b
+  - 腾讯QQ
+system_addendum: |
+  App skill — QQ:
+  - Similar to WeChat: search/contact → chat → type → tap 发送.
+  - Do not re-tap the desktop QQ icon once inside the app.
+  - Prefer selectors; use ask_user for payments/red packets.
+user_hints: |
+  QQ playbook: 搜索联系人 → 进会话 → 输入框 type → 点发送.
+selectors:
+  发送:
+    text: "发送"
+  搜索:
+    textContains: "搜索"
+  联系人:
+    textContains: "联系人"
+  消息:
+    textContains: "消息"
+flow:
+  - 确认在 QQ 内
+  - 搜索或联系人找到对象
+  - 输入并发送

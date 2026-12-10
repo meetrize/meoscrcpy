@@ -21,6 +21,13 @@ from .perceive.stability import wait_ui_stable
 from .perceive.tree import TreeClient
 from .safety.gate import SafetyGate
 from .session import AgentSession
+from .skills import (
+    load_all_skills,
+    match_skills,
+    skill_selector_for_label,
+    skill_system_addendum,
+    skill_user_block,
+)
 from .text_input import type_text
 
 
@@ -58,17 +65,22 @@ def call_vlm(
     mime: str = "image/jpeg",
     tree_summary: str = "",
     frame_size: tuple[int, int] | None = None,
+    skill_system: str = "",
+    skill_block: str = "",
 ) -> dict[str, Any]:
     if not api_key:
         raise RuntimeError("vlm.api_key is empty; set it in config.toml")
 
     b64 = base64.b64encode(image_bytes).decode("ascii")
     url = api_base.rstrip("/") + "/chat/completions"
+    system = prompts.SYSTEM_PROMPT
+    if skill_system.strip():
+        system = system + "\n\n" + skill_system.strip()
     payload = {
         "model": model,
         "temperature": 0.1,
         "messages": [
-            {"role": "system", "content": prompts.SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {
                 "role": "user",
                 "content": [
@@ -80,6 +92,7 @@ def call_vlm(
                             history,
                             tree_summary=tree_summary,
                             frame_size=frame_size,
+                            skill_block=skill_block,
                         ),
                     },
                     {
@@ -297,11 +310,21 @@ def run_task(
     last_action_key = ""
     repeat_count = 0
     consecutive_errors = 0
+    skill_catalog = load_all_skills()
+    active_skills = match_skills("", task, skills=skill_catalog)
     _emit(
         session,
         "info",
         f"task goals: {goal_labels}" if goal_labels else "task goals: (none parsed)",
     )
+    if active_skills:
+        _emit(
+            session,
+            "info",
+            "skills (task): " + ", ".join(f"{s.name}({s.id})" for s in active_skills),
+        )
+    elif skill_catalog:
+        _emit(session, "info", f"skills loaded: {len(skill_catalog)} (none matched yet)")
 
     for step in range(1, max_steps + 1):
         if session and session.should_stop():
@@ -311,16 +334,9 @@ def run_task(
             _emit(session, "warn", "stopped while paused")
             return False
 
-        # All parsed goals already tapped → finish without more VLM spend
+        # All parsed goals finished → stop (do not stop after only opening an app)
         if goal_labels and all(g in completed_labels for g in goal_labels):
             _emit(session, "info", "all task goals completed → done")
-            return True
-        if goal_labels and goal_labels[-1] in completed_labels:
-            _emit(
-                session,
-                "info",
-                f"final goal already tapped: {goal_labels[-1]!r} → done",
-            )
             return True
 
         _emit(session, "info", f"[step {step}] capturing frame + tree…")
@@ -376,16 +392,37 @@ def run_task(
             _emit(session, "error", f"safety block: {pkg_dec.reason}")
             return False
 
-        # Heuristic: advance to the next unfinished goal label only
+        # Refresh skills with foreground package (prefer package match)
+        prev_skill_ids = tuple(s.id for s in active_skills)
+        active_skills = match_skills(package, task, skills=skill_catalog)
+        skill_ids = tuple(s.id for s in active_skills)
+        if skill_ids and skill_ids != prev_skill_ids:
+            _emit(
+                session,
+                "info",
+                f"skills@{package or 'task'}: "
+                + ", ".join(f"{s.name}({s.id})" for s in active_skills),
+            )
+
+        # Heuristic: skill selectors first, then goal-label taps
         action: Optional[dict[str, Any]] = None
         if mode in ("hybrid", "tree") and tree is not None:
-            action = _try_heuristic_tap(
-                task,
+            action = _try_skill_heuristic(
                 locator,
                 frame,
+                skills=active_skills,
                 completed_labels=completed_labels,
                 goal_labels=goal_labels,
             )
+            if action is None:
+                action = _try_heuristic_tap(
+                    task,
+                    locator,
+                    frame,
+                    completed_labels=completed_labels,
+                    goal_labels=goal_labels,
+                    skills=active_skills,
+                )
 
         if action is None and mode == "tree":
             _emit(session, "warn", "tree-only mode and no heuristic match; stopping")
@@ -406,6 +443,8 @@ def run_task(
                     mime=image_mime,
                     tree_summary=tree_summary,
                     frame_size=(fw, fh) if fw and fh else None,
+                    skill_system=skill_system_addendum(active_skills),
+                    skill_block=skill_user_block(active_skills, package),
                 )
             except Exception as e:
                 _emit(session, "error", f"VLM error: {e}")
@@ -422,20 +461,22 @@ def run_task(
             repeat_count = 1
             last_action_key = action_key
         if repeat_count >= 2:
-            # Same tap looping (e.g. title still matches after open) → treat as done
-            if goal_labels and goal_labels[-1] in completed_labels:
-                _emit(session, "info", "repeated action after final goal → done")
-                return True
+            # Same tap looping (e.g. still matching "微信" after open): mark done and continue
             if str(action.get("reason") or "").startswith("heuristic:"):
-                label = _selector_label(action)
+                label = _selector_label(action) or str(action.get("goal_label") or "")
                 if label:
                     completed_labels.add(label)
                 _emit(
                     session,
                     "info",
-                    f"heuristic stuck on {label or action_key!r} → done",
+                    f"heuristic stuck on {label or action_key!r} → mark done, continue",
                 )
-                return True
+                repeat_count = 0
+                last_action_key = ""
+                if goal_labels and all(g in completed_labels for g in goal_labels):
+                    _emit(session, "info", "all task goals completed → done")
+                    return True
+                continue
             _emit(session, "warn", f"repeated action {repeat_count}x; forcing done")
             return True
 
@@ -501,14 +542,16 @@ def run_task(
                     completed_labels.add(g)
             # Also mark exact selector text as completed for anti-loop
             completed_labels.add(label)
+        # Typing can complete a "发送xxx" goal without a tap label
+        if name == "type":
+            typed = str(action.get("text") or "").strip()
+            if typed:
+                for g in goal_labels:
+                    if g == typed or g in typed or typed in g:
+                        completed_labels.add(g)
 
-        # Final quoted/click target successfully tapped → stop immediately
-        if goal_labels and goal_labels[-1] in completed_labels:
-            _emit(
-                session,
-                "info",
-                f"final goal tapped: {goal_labels[-1]!r} → done",
-            )
+        if goal_labels and all(g in completed_labels for g in goal_labels):
+            _emit(session, "info", "all task goals completed → done")
             return True
 
         if wait_stable:
@@ -535,28 +578,62 @@ def run_task(
 
 
 def _extract_task_labels(task: str) -> list[str]:
-    """Ordered UI labels mentioned in the task (quoted first, then 打开/点击…)."""
+    """Ordered goals from the task: open app → find contact → send text, etc."""
     labels: list[str] = []
-    for c in re.findall(r"[「\"'“](.+?)[」\"'”]", task):
-        c = c.strip()
-        if c and c not in labels:
+
+    def _add(c: str) -> None:
+        c = (c or "").strip()
+        c = re.sub(r"(二字|三个字|几个字)$", "", c).strip()
+        if c and c not in labels and len(c) <= 40:
             labels.append(c)
+
+    for c in re.findall(r"[「\"'“](.+?)[」\"'”]", task):
+        _add(c)
+    # 打开/点击/进入/选择/搜索 X
     for m in re.finditer(
         r"(?:打开|点击|进入|选择|搜索)\s*[「\"'“]?([A-Za-z0-9_\-\u4e00-\u9fff]{1,40})",
         task,
     ):
-        c = m.group(1).strip()
-        if c and c not in labels:
-            labels.append(c)
-    # Prefer a natural order: open-app first, then quoted targets.
-    # If both "打开X" and quoted Y exist, put open labels before final click.
-    opens = [x for x in labels if x in task and f"打开{x}" in task.replace(" ", "")]
+        _add(m.group(1))
+    # 找到联系人 X / 找到 X / 找一下 X / 联系人 X
+    for m in re.finditer(
+        r"(?:找到(?:\s*联系人)?|找一下|联系人)\s*[「\"'“]?([A-Za-z0-9_\-\u4e00-\u9fff]{1,40})",
+        task,
+    ):
+        if m.group(1) not in ("联系人", "微信", "消息", "聊天"):
+            _add(m.group(1))
+    # 发送/发给/发 X（可带「」或「二字」）；避免匹配「发给」里的「发」
+    for m in re.finditer(
+        r"(?:发送|发给|(?<![发向])发)\s*[「\"'“]?([A-Za-z0-9_\-\u4e00-\u9fff]{1,40})",
+        task,
+    ):
+        _add(m.group(1))
+
+    # Prefer natural order: 打开X first, then 找到/联系人, then 发送, then quoted.
+    compact = task.replace(" ", "")
+    opens = [x for x in labels if f"打开{x}" in compact]
+    finds = [
+        x
+        for x in labels
+        if any(
+            p in compact
+            for p in (f"找到{x}", f"找到联系人{x}", f"找一下{x}", f"联系人{x}")
+        )
+    ]
+    sends = [
+        x
+        for x in labels
+        if any(p in compact for p in (f"发送{x}", f"发给{x}", f"发{x}"))
+    ]
     quoted = [x for x in re.findall(r"[「\"'“](.+?)[」\"'”]", task)]
     ordered: list[str] = []
-    for x in opens + quoted + labels:
-        x = x.strip()
+    for x in opens + finds + sends + quoted + labels:
+        x = re.sub(r"(二字|三个字|几个字)$", "", (x or "").strip()).strip()
         if x and x not in ordered:
             ordered.append(x)
+    # Typing the message is not enough — still need to tap Send.
+    if re.search(r"发送|发给", task) and "发送" not in ordered:
+        ordered.append("发送")
     return ordered
 
 
@@ -581,6 +658,39 @@ def _action_fingerprint(action: dict[str, Any]) -> str:
     )
 
 
+def _try_skill_heuristic(
+    locator: Locator,
+    frame_bytes: bytes,
+    *,
+    skills: list | None = None,
+    completed_labels: set[str] | None = None,
+    goal_labels: list[str] | None = None,
+) -> Optional[dict[str, Any]]:
+    """Tap using skill-preferred selectors for the next unfinished goal."""
+    if not skills:
+        return None
+    completed = completed_labels or set()
+    for c in list(goal_labels or []):
+        c = (c or "").strip()
+        if not c or c in completed or any(c in d or d in c for d in completed):
+            continue
+        sel = skill_selector_for_label(skills, c)
+        if not sel:
+            continue
+        found = locator.locate_selector(sel, frame_bytes=frame_bytes)
+        if found:
+            print(f"[skill] matched {c!r} via {found.source} sel={sel}")
+            return {
+                "action": "tap",
+                "x": found.x,
+                "y": found.y,
+                "selector": sel,
+                "reason": f"skill:{found.source}",
+                "goal_label": c,
+            }
+    return None
+
+
 def _try_heuristic_tap(
     task: str,
     locator: Locator,
@@ -588,10 +698,12 @@ def _try_heuristic_tap(
     *,
     completed_labels: set[str] | None = None,
     goal_labels: list[str] | None = None,
+    skills: list | None = None,
 ) -> Optional[dict[str, Any]]:
     """Tap the next unfinished goal label via tree/OCR (never re-tap completed ones)."""
     completed = completed_labels or set()
     candidates = list(goal_labels or []) or _extract_task_labels(task)
+    compact = task.replace(" ", "")
 
     for c in candidates:
         c = c.strip()
@@ -599,16 +711,25 @@ def _try_heuristic_tap(
             continue
         if c in completed or any(c in done or done in c for done in completed):
             continue
-        found = locator.locate_selector(
-            {"textContains": c}, frame_bytes=frame_bytes
+        # "发送测试" is a type goal — do not heuristic-tap random on-screen "测试"
+        is_send_only = any(
+            p in compact for p in (f"发送{c}", f"发给{c}", f"发{c}")
+        ) and not any(
+            p in compact
+            for p in (f"打开{c}", f"找到{c}", f"点击{c}", f"搜索{c}", f"联系人{c}")
         )
+        if is_send_only:
+            continue
+        # Prefer skill selector when available
+        sel = skill_selector_for_label(skills or [], c) or {"textContains": c}
+        found = locator.locate_selector(sel, frame_bytes=frame_bytes)
         if found:
             print(f"[heuristic] matched {c!r} via {found.source}")
             return {
                 "action": "tap",
                 "x": found.x,
                 "y": found.y,
-                "selector": {"textContains": c},
+                "selector": sel,
                 "reason": f"heuristic:{found.source}",
                 "goal_label": c,
             }

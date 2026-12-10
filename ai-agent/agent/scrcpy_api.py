@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -15,13 +16,27 @@ class ScrcpyApi:
     timeout: float = 2.0
 
     def _headers(self) -> dict[str, str]:
-        h = {"Content-Type": "application/json"}
+        h = {"Content-Type": "application/json; charset=utf-8"}
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
         return h
 
     def _url(self, path: str) -> str:
         return self.base_url.rstrip("/") + path
+
+    def _post_json(
+        self, path: str, body: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        # ensure_ascii=False so Chinese is UTF-8, not \\uXXXX (AI API parser).
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        r = requests.post(
+            self._url(path),
+            headers=self._headers(),
+            data=data,
+            timeout=self.timeout if timeout is None else timeout,
+        )
+        r.raise_for_status()
+        return r.json()
 
     def status(self) -> dict[str, Any]:
         r = requests.get(
@@ -51,14 +66,9 @@ class ScrcpyApi:
         return r.content
 
     def tap(self, x: int, y: int, duration_ms: int = 0) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/tap"),
-            headers=self._headers(),
-            json={"x": x, "y": y, "duration_ms": duration_ms},
-            timeout=self.timeout,
+        return self._post_json(
+            "/v1/input/tap", {"x": x, "y": y, "duration_ms": duration_ms}
         )
-        r.raise_for_status()
-        return r.json()
 
     def swipe(
         self,
@@ -68,10 +78,9 @@ class ScrcpyApi:
         y2: int,
         duration_ms: int = 300,
     ) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/swipe"),
-            headers=self._headers(),
-            json={
+        return self._post_json(
+            "/v1/input/swipe",
+            {
                 "x1": x1,
                 "y1": y1,
                 "x2": x2,
@@ -80,72 +89,29 @@ class ScrcpyApi:
             },
             timeout=max(self.timeout, duration_ms / 1000 + 2),
         )
-        r.raise_for_status()
-        return r.json()
 
     def touch(self, action: str, x: int, y: int) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/touch"),
-            headers=self._headers(),
-            json={"action": action, "x": x, "y": y},
-            timeout=self.timeout,
+        return self._post_json(
+            "/v1/input/touch", {"action": action, "x": x, "y": y}
         )
-        r.raise_for_status()
-        return r.json()
 
     def key(self, keycode: str | int) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/key"),
-            headers=self._headers(),
-            json={"keycode": keycode},
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/input/key", {"keycode": keycode})
 
     def text(self, text: str) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/text"),
-            headers=self._headers(),
-            json={"text": text},
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/input/text", {"text": text})
 
     def back(self) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/back"), headers=self._headers(), json={}, timeout=self.timeout
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/input/back", {})
 
     def home(self) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/home"), headers=self._headers(), json={}, timeout=self.timeout
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/input/home", {})
 
     def rotate(self) -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/rotate"),
-            headers=self._headers(),
-            json={},
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/input/rotate", {})
 
     def notification(self, action: str = "expand") -> dict[str, Any]:
-        r = requests.post(
-            self._url("/v1/input/notification"),
-            headers=self._headers(),
-            json={"action": action},
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/input/notification", {"action": action})
 
     def start_app(self, name: Optional[str] = None, package: Optional[str] = None) -> dict[str, Any]:
         body: dict[str, str] = {}
@@ -153,11 +119,4 @@ class ScrcpyApi:
             body["name"] = name
         if package:
             body["package"] = package
-        r = requests.post(
-            self._url("/v1/app/start"),
-            headers=self._headers(),
-            json=body,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._post_json("/v1/app/start", body)

@@ -383,6 +383,11 @@ def main(argv: list[str] | None = None) -> int:
         def delete_prompt(tid: str):
             return ui_store.delete_prompt(tid)
 
+        def list_skills():
+            from .skills import public_skills_list
+
+            return public_skills_list()
+
         def get_screen_jpeg():
             try:
                 return backend.frame_jpeg()
@@ -450,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
             list_prompts=list_prompts,
             save_prompt=save_prompt,
             delete_prompt=delete_prompt,
+            list_skills=list_skills,
             get_screen_jpeg=get_screen_jpeg,
             screen_action=screen_action,
         )

@@ -1,0 +1,37 @@
+id: wechat
+name: 微信
+priority: 10
+packages:
+  - com.tencent.mm
+task_match:
+  - 微信
+  - wechat
+  - WeChat
+system_addendum: |
+  App skill — WeChat (微信):
+  - After the app is open, do NOT tap the desktop “微信” icon again.
+  - To find a contact: prefer top Search (搜索) or 通讯录; type the name; open the chat.
+  - To send a message: tap the bottom input field → action=type with real Chinese text
+    → then tap the Send button (发送). Typing alone is NOT done.
+  - Prefer selectors (text/textContains/description) over raw x/y.
+  - Avoid payment / 红包 / 转账 unless the user explicitly asked; use ask_user for those.
+user_hints: |
+  WeChat playbook: 搜索/通讯录找人 → 进聊天 → 点输入框 → type → 点「发送」.
+  If the input box already has focus and Recent actions show type(...), next action is tap 发送.
+selectors:
+  发送:
+    text: "发送"
+  搜索:
+    textContains: "搜索"
+  通讯录:
+    textContains: "通讯录"
+  微信:
+    textContains: "微信"
+  输入框:
+    description: "输入"
+flow:
+  - 确认已在微信内（不要重复点桌面图标）
+  - 用搜索或通讯录找到联系人并进入聊天
+  - 点击底部输入框
+  - 输入要发送的文字
+  - 点击「发送」

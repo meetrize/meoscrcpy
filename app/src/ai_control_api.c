@@ -202,6 +202,60 @@ json_get_number(const char *json, const char *key, double *out) {
 }
 
 static bool
+json_utf8_append(char *out, size_t out_size, size_t *j, unsigned codepoint) {
+    if (codepoint <= 0x7F) {
+        if (*j + 1 >= out_size) {
+            return false;
+        }
+        out[(*j)++] = (char) codepoint;
+    } else if (codepoint <= 0x7FF) {
+        if (*j + 2 >= out_size) {
+            return false;
+        }
+        out[(*j)++] = (char) (0xC0 | (codepoint >> 6));
+        out[(*j)++] = (char) (0x80 | (codepoint & 0x3F));
+    } else if (codepoint <= 0xFFFF) {
+        if (*j + 3 >= out_size) {
+            return false;
+        }
+        out[(*j)++] = (char) (0xE0 | (codepoint >> 12));
+        out[(*j)++] = (char) (0x80 | ((codepoint >> 6) & 0x3F));
+        out[(*j)++] = (char) (0x80 | (codepoint & 0x3F));
+    } else if (codepoint <= 0x10FFFF) {
+        if (*j + 4 >= out_size) {
+            return false;
+        }
+        out[(*j)++] = (char) (0xF0 | (codepoint >> 18));
+        out[(*j)++] = (char) (0x80 | ((codepoint >> 12) & 0x3F));
+        out[(*j)++] = (char) (0x80 | ((codepoint >> 6) & 0x3F));
+        out[(*j)++] = (char) (0x80 | (codepoint & 0x3F));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static int
+json_hex4(const char *p) {
+    int v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char c = p[i];
+        int d;
+        if (c >= '0' && c <= '9') {
+            d = c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            d = c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            d = c - 'A' + 10;
+        } else {
+            return -1;
+        }
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+static bool
 json_get_string(const char *json, const char *key, char *out, size_t out_size) {
     char pattern[64];
     snprintf(pattern, sizeof(pattern), "\"%s\"", key);
@@ -225,6 +279,55 @@ json_get_string(const char *json, const char *key, char *out, size_t out_size) {
     while (*p && *p != '"' && j + 1 < out_size) {
         if (*p == '\\' && p[1]) {
             ++p;
+            if (*p == 'u') {
+                // JSON \uXXXX (and surrogate pairs) → UTF-8
+                int cu1 = json_hex4(p + 1);
+                if (cu1 < 0) {
+                    return false;
+                }
+                p += 5;
+                unsigned codepoint = (unsigned) cu1;
+                if (cu1 >= 0xD800 && cu1 <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                    int cu2 = json_hex4(p + 2);
+                    if (cu2 >= 0xDC00 && cu2 <= 0xDFFF) {
+                        codepoint = 0x10000
+                            + (((unsigned) cu1 - 0xD800) << 10)
+                            + ((unsigned) cu2 - 0xDC00);
+                        p += 6;
+                    }
+                }
+                if (!json_utf8_append(out, out_size, &j, codepoint)) {
+                    return false;
+                }
+                continue;
+            }
+            char ch = *p++;
+            switch (ch) {
+                case '"':
+                case '\\':
+                case '/':
+                    out[j++] = ch;
+                    break;
+                case 'b':
+                    out[j++] = '\b';
+                    break;
+                case 'f':
+                    out[j++] = '\f';
+                    break;
+                case 'n':
+                    out[j++] = '\n';
+                    break;
+                case 'r':
+                    out[j++] = '\r';
+                    break;
+                case 't':
+                    out[j++] = '\t';
+                    break;
+                default:
+                    out[j++] = ch;
+                    break;
+            }
+            continue;
         }
         out[j++] = *p++;
     }
