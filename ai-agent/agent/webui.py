@@ -737,12 +737,15 @@ screenImg.addEventListener('mousemove', (ev) => {
 });
 screenImg.addEventListener('pointerdown', (ev) => {
   if (!screenControlOn) return;
+  // Ignore right/middle click — right-click is handled as Back.
+  if (ev.button !== 0) { ev.preventDefault(); return; }
   const p=mapPointerToFrame(ev); if (!p) return;
   screenImg.setPointerCapture(ev.pointerId);
-  drag={x:p.x,y:p.y};
+  drag={x:p.x,y:p.y,pointerId:ev.pointerId};
 });
 screenImg.addEventListener('pointerup', async (ev) => {
   if (!screenControlOn || !drag) return;
+  if (ev.button !== 0) { drag=null; return; }
   const p=mapPointerToFrame(ev); const start=drag; drag=null; if (!p) return;
   const dist=Math.hypot(p.x-start.x,p.y-start.y); showRipple(ev);
   if (dist<12) {
@@ -754,7 +757,28 @@ screenImg.addEventListener('pointerup', async (ev) => {
   }
   setTimeout(refreshScreen,120);
 });
-document.getElementById('btnScreenBack').onclick = async () => { await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); setTimeout(refreshScreen,120); };
+screenImg.addEventListener('pointercancel', () => { drag=null; });
+async function screenBack() {
+  const r = await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  toast(r.ok ? '已返回' : ('返回失败：'+(r.error||'')));
+  setTimeout(refreshScreen,120);
+}
+document.getElementById('btnScreenBack').onclick = () => screenBack();
+// Right-click on phone screen = Back (no browser menu, no tap)
+function onScreenContextMenu(ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  drag = null;
+  if (!screenControlOn) return;
+  showRipple(ev);
+  screenBack();
+}
+document.getElementById('screenWrap').addEventListener('contextmenu', onScreenContextMenu);
+screenImg.addEventListener('contextmenu', onScreenContextMenu);
+screenImg.addEventListener('auxclick', (ev) => {
+  // Some browsers fire auxclick for right button; block accidental click handling.
+  if (ev.button === 2) { ev.preventDefault(); ev.stopPropagation(); }
+});
 document.getElementById('btnScreenHome').onclick = async () => { await api('/api/screen/home',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); setTimeout(refreshScreen,120); };
 document.getElementById('btnScreenRefresh').onclick = () => refreshScreen();
 
