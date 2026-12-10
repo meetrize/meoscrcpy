@@ -673,6 +673,45 @@ handle_home(struct sc_ai_control_api *api, sc_socket client) {
 }
 
 static void
+handle_rotate(struct sc_ai_control_api *api, sc_socket client) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_ROTATE_DEVICE,
+    };
+    if (!sc_controller_push_msg(api->controller, &msg)) {
+        send_error(client, 503, "BUSY", "could not rotate");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_notification(struct sc_ai_control_api *api, sc_socket client,
+                    const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    char action[16] = "toggle";
+    json_get_string(body, "action", action, sizeof(action));
+    struct sc_control_msg msg;
+    if (!strcmp(action, "collapse") || !strcmp(action, "close")) {
+        msg.type = SC_CONTROL_MSG_TYPE_COLLAPSE_PANELS;
+    } else {
+        // open / expand / toggle → expand
+        msg.type = SC_CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL;
+    }
+    if (!sc_controller_push_msg(api->controller, &msg)) {
+        send_error(client, 503, "BUSY", "could not toggle notification");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
 handle_app_start(struct sc_ai_control_api *api, sc_socket client,
                  const char *body) {
     if (!api->control_enabled) {
@@ -808,6 +847,11 @@ handle_client(struct sc_ai_control_api *api, sc_socket client) {
         handle_back(api, client);
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/home")) {
         handle_home(api, client);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/rotate")) {
+        handle_rotate(api, client);
+    } else if (!strcmp(method, "POST")
+               && !strcmp(path, "/v1/input/notification")) {
+        handle_notification(api, client, body ? body : "");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/app/start")) {
         handle_app_start(api, client, body ? body : "");
     } else if (!strcmp(method, "OPTIONS")) {

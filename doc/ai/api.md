@@ -191,6 +191,21 @@ scrcpy 客户端在启用 `--ai-api=HOST:PORT` 时，于本机提供 HTTP（及�
 
 注入 `KEYCODE_HOME`。
 
+### `POST /v1/input/rotate`
+
+无 body 或 `{}`。发送 `ROTATE_DEVICE`。
+
+### `POST /v1/input/notification`
+
+```json
+{ "action": "expand" }
+```
+
+| `action` | 说明 |
+|----------|------|
+| `expand` / `open` / `toggle` | 展开通知栏 |
+| `collapse` / `close` | 收起面板 |
+
 ### `POST /v1/app/start`
 
 ```json

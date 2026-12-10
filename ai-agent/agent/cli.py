@@ -418,6 +418,18 @@ def main(argv: list[str] | None = None) -> int:
                     return {"ok": True, **backend.back()}
                 if action == "home":
                     return {"ok": True, **backend.home()}
+                if action == "key":
+                    return {
+                        "ok": True,
+                        **backend.key(body.get("keycode") or ""),
+                    }
+                if action == "rotate":
+                    return {"ok": True, **backend.rotate()}
+                if action == "notification":
+                    return {
+                        "ok": True,
+                        **backend.notification(str(body.get("action") or "expand")),
+                    }
                 return {"ok": False, "error": f"unknown action {action}"}
             except Exception as e:
                 return {"ok": False, "error": str(e)}

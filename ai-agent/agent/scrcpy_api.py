@@ -127,6 +127,26 @@ class ScrcpyApi:
         r.raise_for_status()
         return r.json()
 
+    def rotate(self) -> dict[str, Any]:
+        r = requests.post(
+            self._url("/v1/input/rotate"),
+            headers=self._headers(),
+            json={},
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def notification(self, action: str = "expand") -> dict[str, Any]:
+        r = requests.post(
+            self._url("/v1/input/notification"),
+            headers=self._headers(),
+            json={"action": action},
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return r.json()
+
     def start_app(self, name: Optional[str] = None, package: Optional[str] = None) -> dict[str, Any]:
         body: dict[str, str] = {}
         if name:

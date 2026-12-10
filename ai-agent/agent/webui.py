@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .session import AgentSession
+
+# scrcpy toolbar PNG icons (repo: app/data/toolbar)
+_TOOLBAR_ICON_DIR = (
+    Path(__file__).resolve().parents[2] / "app" / "data" / "toolbar"
+)
 
 _HEALTH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-health")
 _health_lock = threading.Lock()
@@ -58,7 +65,7 @@ HTML = r"""<!doctype html>
 :root {
   --bg:#eef2f6; --panel:#fff; --text:#152033; --muted:#64748b; --line:#d8e0ea;
   --acc:#1f6feb; --acc-soft:#e8f0fe; --ok:#1a7f4b; --warn:#b78103; --err:#c62828;
-  --rail:48px; --header:48px;
+  --rail:44px; --header:48px;
 }
 * { box-sizing:border-box; }
 html, body { height:100%; margin:0; }
@@ -137,9 +144,9 @@ button, input, textarea { font:inherit; }
   content:""; position:absolute; inset:0 -4px;
 }
 
-/* screen column */
+/* screen column — edge-to-edge phone frame, rail on the right */
 .screen-col {
-  background:#0f172a; padding:8px; gap:8px;
+  background:#0b1220; padding:0; gap:0;
   flex-direction:row !important; align-items:stretch;
   overflow:hidden;
   user-select:none; -webkit-user-select:none;
@@ -148,13 +155,13 @@ button, input, textarea { font:inherit; }
 .phone-shell {
   flex:1; min-width:0; min-height:0;
   display:flex; flex-direction:column;
-  background:#111827; border-radius:18px; padding:6px;
+  background:#020617; border-radius:0; padding:0;
   overflow:hidden;
   user-select:none; -webkit-user-select:none;
 }
 .phone-screen-wrap {
   position:relative; flex:1; min-height:0; min-width:0;
-  background:#020617; border-radius:12px; overflow:hidden;
+  background:#020617; border-radius:0; overflow:hidden;
   display:flex; align-items:center; justify-content:center;
   touch-action:none;
   user-select:none; -webkit-user-select:none;
@@ -162,10 +169,10 @@ button, input, textarea { font:inherit; }
 }
 .phone-screen-wrap.dragging { cursor:grabbing; }
 #screenImg {
-  /* Fit entire phone frame into the panel (prefer full height). */
-  max-width:100%; max-height:100%;
-  width:auto; height:auto;
-  object-fit:contain;
+  /* Prefer filling the panel height (no top/bottom letterbox). */
+  height:100%; width:auto; max-width:100%;
+  object-fit:contain; object-position:center;
+  display:block;
   cursor:default;
   user-select:none; -webkit-user-select:none;
   -webkit-user-drag:none; pointer-events:auto;
@@ -186,19 +193,24 @@ button, input, textarea { font:inherit; }
 @keyframes rip { 0%{opacity:1;transform:scale(.4)} 100%{opacity:0;transform:scale(2.2)} }
 .screen-rail {
   width:var(--rail); flex:0 0 var(--rail);
-  display:flex; flex-direction:column; gap:8px; align-items:center; padding-top:4px;
+  display:flex; flex-direction:column; gap:4px; align-items:center;
+  padding:8px 0; background:#111827; border-left:1px solid #1e293b;
+  overflow-y:auto; overflow-x:hidden;
 }
 .rail-btn {
-  width:36px; height:36px; border-radius:10px; border:1px solid #334155;
-  background:#1e293b; color:#e2e8f0; cursor:pointer; display:grid; place-items:center;
-  font-size:14px;
+  width:32px; height:32px; border-radius:9px; border:1px solid transparent;
+  background:transparent; color:#e2e8f0; cursor:pointer; display:grid; place-items:center;
+  font-size:13px; flex:0 0 auto; padding:0;
 }
-.rail-btn:hover { background:#334155; }
-.rail-btn.active { background:#1f6feb; border-color:#1f6feb; color:#fff; }
+.rail-btn img { width:18px; height:18px; display:block; pointer-events:none; filter:brightness(0) invert(1); opacity:.92; }
+.rail-btn:hover { background:#1e293b; }
+.rail-btn.active { background:#1f6feb; border-color:#1f6feb; }
+.rail-btn.active img { filter:none; opacity:1; }
+.rail-sep { width:22px; height:1px; background:#334155; margin:4px 0; flex:0 0 auto; }
 .rail-coords {
   writing-mode: vertical-rl; transform: rotate(180deg);
-  color:#94a3b8; font:11px/1.2 "IBM Plex Mono", monospace;
-  margin-top:auto; padding-bottom:8px; max-height:40%; overflow:hidden;
+  color:#94a3b8; font:10px/1.2 "IBM Plex Mono", monospace;
+  margin-top:auto; padding:8px 0; max-height:18%; overflow:hidden;
 }
 
 /* chat column */
@@ -359,11 +371,19 @@ input, select, .form-card textarea {
         <div id="screenRipple"></div>
       </div>
     </div>
-    <div class="screen-rail">
+    <div class="screen-rail" id="screenRail">
       <button class="rail-btn active" id="chkScreenControlBtn" title="开启/关闭网页点击控制">🖱</button>
-      <button class="rail-btn" id="btnScreenBack" title="返回">←</button>
-      <button class="rail-btn" id="btnScreenHome" title="桌面">⌂</button>
       <button class="rail-btn" id="btnScreenRefresh" title="刷新画面">↻</button>
+      <div class="rail-sep"></div>
+      <button class="rail-btn" data-tb="screenshot" title="截图"><img src="/icons/toolbar/screenshot.png" alt=""/></button>
+      <button class="rail-btn" data-tb="rotate" title="旋转"><img src="/icons/toolbar/rotate.png" alt=""/></button>
+      <button class="rail-btn" data-tb="notification" title="通知栏"><img src="/icons/toolbar/notification.png" alt=""/></button>
+      <button class="rail-btn" data-tb="volume_up" title="音量 +"><img src="/icons/toolbar/volume_up.png" alt=""/></button>
+      <button class="rail-btn" data-tb="volume_down" title="音量 −"><img src="/icons/toolbar/volume_down.png" alt=""/></button>
+      <button class="rail-btn" data-tb="power" title="电源"><img src="/icons/toolbar/power.png" alt=""/></button>
+      <button class="rail-btn" data-tb="back" title="返回"><img src="/icons/toolbar/back.png" alt=""/></button>
+      <button class="rail-btn" data-tb="home" title="桌面"><img src="/icons/toolbar/home.png" alt=""/></button>
+      <button class="rail-btn" data-tb="menu" title="最近任务"><img src="/icons/toolbar/menu.png" alt=""/></button>
       <div class="rail-coords" id="screenCoords">—</div>
     </div>
   </section>
@@ -846,7 +866,39 @@ async function screenBack() {
   toast(r.ok ? '已返回' : ('返回失败：'+(r.error||'')));
   setTimeout(refreshScreen,120);
 }
-document.getElementById('btnScreenBack').onclick = () => screenBack();
+async function screenAction(path, body={}) {
+  const r = await api('/api/screen/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if (!r.ok) toast('失败：'+(r.error||path));
+  setTimeout(refreshScreen, 120);
+  return r;
+}
+async function downloadScreenshot() {
+  try {
+    const r = await fetch('/api/screen.jpg?t='+Date.now(), {cache:'no-store'});
+    if (!r.ok) { toast('截图失败'); return; }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'scrcpy-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jpg';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast('已保存截图');
+  } catch (e) { toast('截图失败'); }
+}
+document.getElementById('screenRail').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('[data-tb]');
+  if (!btn) return;
+  const act = btn.getAttribute('data-tb');
+  if (act === 'screenshot') return downloadScreenshot();
+  if (act === 'rotate') return screenAction('rotate');
+  if (act === 'notification') return screenAction('notification', {action:'expand'});
+  if (act === 'volume_up') return screenAction('key', {keycode:'VOLUME_UP'});
+  if (act === 'volume_down') return screenAction('key', {keycode:'VOLUME_DOWN'});
+  if (act === 'power') return screenAction('key', {keycode:'POWER'});
+  if (act === 'back') return screenBack();
+  if (act === 'home') return screenAction('home');
+  if (act === 'menu') return screenAction('key', {keycode:'APP_SWITCH'});
+});
 // Right-click on phone screen = Back (no browser menu, no tap)
 async function onScreenContextMenu(ev) {
   ev.preventDefault();
@@ -866,7 +918,6 @@ screenImg.addEventListener('contextmenu', onScreenContextMenu);
 screenImg.addEventListener('auxclick', (ev) => {
   if (ev.button === 2) { ev.preventDefault(); ev.stopPropagation(); }
 });
-document.getElementById('btnScreenHome').onclick = async () => { await api('/api/screen/home',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); setTimeout(refreshScreen,120); };
 document.getElementById('btnScreenRefresh').onclick = () => refreshScreen();
 
 /* left/chat resizer + auto-fit phone column width to full-height screen */
@@ -876,15 +927,15 @@ let leftUserSized = false;
 
 function fitLeftToPhoneHeight() {
   if (leftUserSized || window.innerWidth <= 760) return;
-  const h = mainLayout.clientHeight - 16; // screen-col padding
-  const rail = 48, pad = 16;
+  const h = mainLayout.clientHeight;
+  const rail = (document.getElementById('screenRail')?.offsetWidth) || 44;
   const aspect = (screenImg.naturalWidth && screenImg.naturalHeight)
     ? (screenImg.naturalWidth / screenImg.naturalHeight)
     : (9 / 19.5);
-  // Width needed so full phone height fits inside the panel.
-  let left = Math.round(h * aspect) + rail + pad;
-  const maxLeft = Math.floor(window.innerWidth * 0.5);
-  const minLeft = 220;
+  // Width so the phone image can fill the full panel height.
+  let left = Math.ceil(h * aspect) + rail + 2;
+  const maxLeft = Math.floor(window.innerWidth * 0.58);
+  const minLeft = 200;
   left = Math.max(minLeft, Math.min(maxLeft, left));
   mainLayout.style.setProperty('--left-w', left + 'px');
 }
@@ -990,6 +1041,25 @@ def make_handler(
                 return
             if path == "/api/ping":
                 self._json(200, {"ok": True})
+                return
+            if path.startswith("/icons/toolbar/"):
+                name = path.rsplit("/", 1)[-1]
+                if (
+                    not name
+                    or "/" in name
+                    or "\\" in name
+                    or ".." in name
+                    or not name.endswith(".png")
+                ):
+                    self._json(404, {"ok": False, "error": "not found"})
+                    return
+                icon = _TOOLBAR_ICON_DIR / name
+                if not icon.is_file():
+                    self._json(404, {"ok": False, "error": "icon missing"})
+                    return
+                data = icon.read_bytes()
+                ctype = mimetypes.guess_type(name)[0] or "image/png"
+                self._bytes(200, data, ctype)
                 return
             if path == "/api/screen.jpg":
                 if get_screen_jpeg is None:
@@ -1133,6 +1203,9 @@ def make_handler(
                 "/api/screen/touch",
                 "/api/screen/back",
                 "/api/screen/home",
+                "/api/screen/key",
+                "/api/screen/rotate",
+                "/api/screen/notification",
             ):
                 if screen_action is None:
                     self._json(501, {"ok": False, "error": "screen control unavailable"})
