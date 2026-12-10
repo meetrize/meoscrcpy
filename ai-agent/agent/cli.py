@@ -383,6 +383,36 @@ def main(argv: list[str] | None = None) -> int:
         def delete_prompt(tid: str):
             return ui_store.delete_prompt(tid)
 
+        def get_screen_jpeg():
+            try:
+                return backend.frame_jpeg()
+            except Exception:
+                return None
+
+        def screen_action(action: str, body: dict):
+            try:
+                if action == "tap":
+                    x, y = int(body.get("x")), int(body.get("y"))
+                    return {"ok": True, **backend.tap(x, y)}
+                if action == "swipe":
+                    return {
+                        "ok": True,
+                        **backend.swipe(
+                            int(body.get("x1")),
+                            int(body.get("y1")),
+                            int(body.get("x2")),
+                            int(body.get("y2")),
+                            int(body.get("duration_ms") or 280),
+                        ),
+                    }
+                if action == "back":
+                    return {"ok": True, **backend.back()}
+                if action == "home":
+                    return {"ok": True, **backend.home()}
+                return {"ok": False, "error": f"unknown action {action}"}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
         serve_webui(
             host=host,
             port=port,
@@ -399,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
             list_prompts=list_prompts,
             save_prompt=save_prompt,
             delete_prompt=delete_prompt,
+            get_screen_jpeg=get_screen_jpeg,
+            screen_action=screen_action,
         )
         # Flush immediately so open_ui.sh can detect readiness.
         print(f"WebUI: http://{host}:{port}", flush=True)

@@ -114,13 +114,71 @@ header.appbar {
 .icon-btn:hover { background: var(--acc-soft); border-color: #b7cdf5; }
 .icon-btn svg { width:18px; height:18px; }
 .wrap {
-  max-width: 1180px; margin: 0 auto;
+  max-width: 1280px; margin: 0 auto;
   padding: 20px 20px 40px;
   display: grid;
-  grid-template-columns: 1.15fr 0.85fr;
+  grid-template-columns: 300px minmax(0, 1.1fr) minmax(0, 0.9fr);
   gap: 16px;
+  align-items: start;
 }
-@media (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) {
+  .wrap { grid-template-columns: 260px 1fr; }
+  .card-logs { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .wrap { grid-template-columns: 1fr; }
+  .card-logs { grid-column: auto; }
+}
+.phone-shell {
+  margin: 0 auto;
+  width: 100%;
+  max-width: 260px;
+  background: #111827;
+  border-radius: 28px;
+  padding: 12px 10px 16px;
+  box-shadow: 0 18px 40px rgba(17,24,39,0.22);
+}
+.phone-notch {
+  width: 88px; height: 8px; border-radius: 999px;
+  background: #374151; margin: 0 auto 10px;
+}
+.phone-screen-wrap {
+  position: relative;
+  background: #0b1220;
+  border-radius: 16px;
+  overflow: hidden;
+  aspect-ratio: 9 / 19.5;
+  display:grid; place-items:center;
+}
+#screenImg {
+  width: 100%; height: 100%;
+  object-fit: contain;
+  background: #0b1220;
+  cursor: crosshair;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+#screenImg.disabled { cursor: not-allowed; opacity: 0.72; }
+#screenPlaceholder {
+  position:absolute; inset:0; display:grid; place-items:center;
+  color:#9ca3af; font-size:12px; padding:16px; text-align:center;
+  pointer-events:none;
+}
+#screenRipple {
+  position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px;
+  border-radius:50%; border:2px solid #60a5fa; background:rgba(96,165,250,0.35);
+  pointer-events:none; opacity:0; transform:scale(0.4);
+}
+#screenRipple.show { animation: rip .45s ease-out; }
+@keyframes rip {
+  0% { opacity:1; transform:scale(0.4); }
+  100% { opacity:0; transform:scale(2.2); }
+}
+.screen-meta {
+  margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+  justify-content:space-between;
+}
+.screen-meta .coords { font-family:"IBM Plex Mono", monospace; font-size:11px; color:var(--muted); }
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -307,6 +365,32 @@ button.btn:disabled { opacity:.45; cursor:not-allowed; }
 </header>
 
 <main class="wrap">
+  <section class="card card-screen">
+    <div class="section-head">
+      <h2>屏幕预览</h2>
+      <label class="checkline" style="margin:0" title="开启后可在预览图上点击/拖动操作手机">
+        <input type="checkbox" id="chkScreenControl" checked/> 可点击
+      </label>
+    </div>
+    <div class="phone-shell">
+      <div class="phone-notch"></div>
+      <div class="phone-screen-wrap" id="screenWrap">
+        <img id="screenImg" alt="device screen" class="disabled"/>
+        <div id="screenPlaceholder">等待设备画面…</div>
+        <div id="screenRipple"></div>
+      </div>
+    </div>
+    <div class="screen-meta">
+      <span class="coords" id="screenCoords">—</span>
+      <div class="row" style="margin:0">
+        <button class="btn" id="btnScreenBack" title="返回">←</button>
+        <button class="btn" id="btnScreenHome" title="桌面">⌂</button>
+        <button class="btn" id="btnScreenRefresh" title="刷新画面">↻</button>
+      </div>
+    </div>
+    <p class="muted" style="margin:10px 0 0">点击预览图 = 点击手机；按住拖动 = 滑动。坐标为画面像素。</p>
+  </section>
+
   <section class="card">
     <div class="section-head">
       <h2>预定义提示词</h2>
@@ -334,7 +418,7 @@ button.btn:disabled { opacity:.45; cursor:not-allowed; }
     <label class="checkline"><input type="checkbox" id="chkSkipSensitive"/> 允许全部敏感提示（下次不再确认）</label>
   </section>
 
-  <section class="card">
+  <section class="card card-logs">
     <div class="section-head">
       <h2>运行日志</h2>
       <button class="btn" id="btnClearLogs">清空</button>
@@ -723,10 +807,118 @@ document.getElementById('chkSkipSensitive').onchange = async (e) => {
 };
 document.getElementById('btnClearLogs').onclick = () => { document.getElementById('logs').innerHTML=''; lastLogTs = 0; };
 
+/* ---- live screen preview + click/swipe ---- */
+let screenBusy = false;
+let screenTimer = null;
+let drag = null;
+const screenImg = document.getElementById('screenImg');
+const screenPlaceholder = document.getElementById('screenPlaceholder');
+const screenCoords = document.getElementById('screenCoords');
+const screenRipple = document.getElementById('screenRipple');
+const chkScreenControl = document.getElementById('chkScreenControl');
+
+function screenControlOn() { return !!chkScreenControl.checked; }
+function mapPointerToFrame(ev) {
+  const rect = screenImg.getBoundingClientRect();
+  const nw = screenImg.naturalWidth || 0;
+  const nh = screenImg.naturalHeight || 0;
+  if (!nw || !nh || rect.width <= 0 || rect.height <= 0) return null;
+  // object-fit: contain letterboxing
+  const scale = Math.min(rect.width / nw, rect.height / nh);
+  const dispW = nw * scale, dispH = nh * scale;
+  const offX = (rect.width - dispW) / 2;
+  const offY = (rect.height - dispH) / 2;
+  const x = (ev.clientX - rect.left - offX) / scale;
+  const y = (ev.clientY - rect.top - offY) / scale;
+  if (x < 0 || y < 0 || x > nw || y > nh) return null;
+  return { x: Math.round(x), y: Math.round(y), nw, nh };
+}
+function showRipple(ev) {
+  const wrap = document.getElementById('screenWrap').getBoundingClientRect();
+  screenRipple.style.left = (ev.clientX - wrap.left) + 'px';
+  screenRipple.style.top = (ev.clientY - wrap.top) + 'px';
+  screenRipple.classList.remove('show');
+  void screenRipple.offsetWidth;
+  screenRipple.classList.add('show');
+}
+async function refreshScreen() {
+  if (screenBusy) return;
+  screenBusy = true;
+  try {
+    const r = await fetch('/api/screen.jpg?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) {
+      screenPlaceholder.style.display = 'grid';
+      screenPlaceholder.textContent = '暂无画面（请确认 scrcpy --ai-api 已启动）';
+      screenImg.classList.add('disabled');
+      return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const old = screenImg.dataset.url;
+    screenImg.onload = () => {
+      if (old) URL.revokeObjectURL(old);
+      screenPlaceholder.style.display = 'none';
+      screenImg.classList.toggle('disabled', !screenControlOn());
+    };
+    screenImg.dataset.url = url;
+    screenImg.src = url;
+  } catch (e) {
+    screenPlaceholder.style.display = 'grid';
+    screenPlaceholder.textContent = '画面获取失败';
+  } finally {
+    screenBusy = false;
+  }
+}
+chkScreenControl.onchange = () => {
+  screenImg.classList.toggle('disabled', !screenControlOn());
+};
+screenImg.addEventListener('mousemove', (ev) => {
+  const p = mapPointerToFrame(ev);
+  screenCoords.textContent = p ? (p.x + ', ' + p.y + ' / ' + p.nw + '×' + p.nh) : '—';
+});
+screenImg.addEventListener('mouseleave', () => { screenCoords.textContent = '—'; });
+screenImg.addEventListener('pointerdown', (ev) => {
+  if (!screenControlOn()) return;
+  const p = mapPointerToFrame(ev);
+  if (!p) return;
+  screenImg.setPointerCapture(ev.pointerId);
+  drag = { x: p.x, y: p.y, cx: ev.clientX, cy: ev.clientY };
+});
+screenImg.addEventListener('pointerup', async (ev) => {
+  if (!screenControlOn() || !drag) return;
+  const p = mapPointerToFrame(ev);
+  const start = drag;
+  drag = null;
+  if (!p) return;
+  const dist = Math.hypot(p.x - start.x, p.y - start.y);
+  showRipple(ev);
+  if (dist < 12) {
+    const r = await api('/api/screen/tap', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({x:p.x, y:p.y})});
+    toast(r.ok ? ('点击 ' + p.x + ',' + p.y) : ('点击失败：' + (r.error || '')));
+  } else {
+    const r = await api('/api/screen/swipe', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({x1:start.x, y1:start.y, x2:p.x, y2:p.y, duration_ms:280})});
+    toast(r.ok ? '已滑动' : ('滑动失败：' + (r.error || '')));
+  }
+  setTimeout(refreshScreen, 120);
+});
+document.getElementById('btnScreenBack').onclick = async () => {
+  const r = await api('/api/screen/back', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  toast(r.ok ? '已返回' : (r.error || '失败'));
+  setTimeout(refreshScreen, 120);
+};
+document.getElementById('btnScreenHome').onclick = async () => {
+  const r = await api('/api/screen/home', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  toast(r.ok ? '已回桌面' : (r.error || '失败'));
+  setTimeout(refreshScreen, 120);
+};
+document.getElementById('btnScreenRefresh').onclick = () => refreshScreen();
+
 loadPrompts();
 loadProfiles();
 setInterval(refresh, 800);
 refresh();
+refreshScreen();
+screenTimer = setInterval(refreshScreen, 700);
 </script>
 </body>
 </html>
@@ -747,6 +939,8 @@ def make_handler(
     list_prompts: Callable[[], dict[str, Any]] | None = None,
     save_prompt: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
+    get_screen_jpeg: Callable[[], bytes | None] | None = None,
+    screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -756,6 +950,14 @@ def make_handler(
             data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _bytes(self, code: int, data: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -781,6 +983,20 @@ def make_handler(
                 return
             if path == "/api/ping":
                 self._json(200, {"ok": True})
+                return
+            if path == "/api/screen.jpg":
+                if get_screen_jpeg is None:
+                    self._json(501, {"ok": False, "error": "screen unavailable"})
+                    return
+                try:
+                    jpeg = get_screen_jpeg()
+                except Exception as e:
+                    self._json(502, {"ok": False, "error": str(e)})
+                    return
+                if not jpeg:
+                    self._json(503, {"ok": False, "error": "no frame"})
+                    return
+                self._bytes(200, jpeg, "image/jpeg")
                 return
             if path == "/api/status":
                 self._json(
@@ -904,6 +1120,21 @@ def make_handler(
                     return
                 self._json(200, delete_prompt(str(body.get("id") or "")))
                 return
+            if path in (
+                "/api/screen/tap",
+                "/api/screen/swipe",
+                "/api/screen/back",
+                "/api/screen/home",
+            ):
+                if screen_action is None:
+                    self._json(501, {"ok": False, "error": "screen control unavailable"})
+                    return
+                action = path.rsplit("/", 1)[-1]
+                try:
+                    self._json(200, screen_action(action, body))
+                except Exception as e:
+                    self._json(502, {"ok": False, "error": str(e)})
+                return
             self._json(404, {"ok": False, "error": "not found"})
 
     return Handler
@@ -926,6 +1157,8 @@ def serve_webui(
     list_prompts: Callable[[], dict[str, Any]] | None = None,
     save_prompt: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
+    get_screen_jpeg: Callable[[], bytes | None] | None = None,
+    screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     handler = make_handler(
         session,
@@ -941,6 +1174,8 @@ def serve_webui(
         list_prompts=list_prompts,
         save_prompt=save_prompt,
         delete_prompt=delete_prompt,
+        get_screen_jpeg=get_screen_jpeg,
+        screen_action=screen_action,
     )
 
     class ReusableServer(ThreadingHTTPServer):
