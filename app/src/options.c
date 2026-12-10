@@ -76,6 +76,14 @@ const struct scrcpy_options scrcpy_options_default = {
     .v4l2_device = NULL,
     .v4l2_buffer = 0,
 #endif
+#ifdef HAVE_AI_API
+    .ai_api_enabled = false,
+    .ai_api_addr = 0x7F000001, // 127.0.0.1
+    .ai_api_port = 27184,
+    .ai_api_token = NULL,
+    .ai_jpeg_quality = 80,
+    .ai_max_fps = 5,
+#endif
 #ifdef HAVE_USB
     .otg = false,
 #endif

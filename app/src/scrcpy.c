@@ -47,6 +47,10 @@
 #ifdef HAVE_V4L2
 # include "v4l2_sink.h"
 #endif
+#ifdef HAVE_AI_API
+# include "ai_control_api.h"
+# include "ai_frame_sink.h"
+#endif
 #include "video_regulator.h"
 
 #define SC_BACKPRESSURE_THRESHOLD 8 // in-flight frames in video regulator
@@ -65,6 +69,10 @@ struct scrcpy {
 #ifdef HAVE_V4L2
     struct sc_v4l2_sink v4l2_sink;
     struct sc_video_regulator v4l2_regulator;
+#endif
+#ifdef HAVE_AI_API
+    struct sc_ai_frame_sink ai_frame_sink;
+    struct sc_ai_control_api ai_control_api;
 #endif
     struct sc_controller controller;
     struct sc_file_pusher file_pusher;
@@ -399,6 +407,11 @@ scrcpy(struct scrcpy_options *options) {
 #ifdef HAVE_V4L2
     bool v4l2_sink_initialized = false;
     bool v4l2_regulator_initialized = false;
+#endif
+#ifdef HAVE_AI_API
+    bool ai_frame_sink_initialized = false;
+    bool ai_control_api_initialized = false;
+    bool ai_control_api_started = false;
 #endif
     bool video_regulator_initialized = false;
     bool video_demuxer_started = false;
@@ -856,6 +869,9 @@ aoa_complete:
 #ifdef HAVE_V4L2
     needs_video_decoder |= !!options->v4l2_device;
 #endif
+#ifdef HAVE_AI_API
+    needs_video_decoder |= options->ai_api_enabled;
+#endif
     if (needs_video_decoder) {
         struct sc_screen *screen = options->video_playback ? &s->screen : NULL;
         assert(!screen || screen_initialized);
@@ -961,6 +977,42 @@ aoa_complete:
         sc_frame_source_add_sink(src, &s->v4l2_sink.frame_sink);
 
         v4l2_sink_initialized = true;
+    }
+#endif
+
+#ifdef HAVE_AI_API
+    if (options->ai_api_enabled) {
+        struct sc_ai_frame_sink_params sink_params = {
+            .jpeg_quality = options->ai_jpeg_quality,
+            .max_fps = options->ai_max_fps,
+        };
+        if (!sc_ai_frame_sink_init(&s->ai_frame_sink, &sink_params)) {
+            goto end;
+        }
+        ai_frame_sink_initialized = true;
+
+        struct sc_frame_source *src = &s->video_decoder.frame_source;
+        sc_frame_source_add_sink(src, &s->ai_frame_sink.frame_sink);
+
+        struct sc_ai_control_api_params api_params = {
+            .bind_addr = options->ai_api_addr,
+            .bind_port = options->ai_api_port,
+            .token = options->ai_api_token,
+            .frame_sink = &s->ai_frame_sink,
+            .controller = options->control ? &s->controller : NULL,
+            .control_enabled = options->control,
+            .device_name = s->server.info.device_name,
+            .serial = s->server.serial,
+        };
+        if (!sc_ai_control_api_init(&s->ai_control_api, &api_params)) {
+            goto end;
+        }
+        ai_control_api_initialized = true;
+
+        if (!sc_ai_control_api_start(&s->ai_control_api)) {
+            goto end;
+        }
+        ai_control_api_started = true;
     }
 #endif
 
@@ -1137,6 +1189,19 @@ end:
     }
     if (v4l2_sink_initialized) {
         sc_v4l2_sink_destroy(&s->v4l2_sink);
+    }
+#endif
+
+#ifdef HAVE_AI_API
+    if (ai_control_api_started) {
+        sc_ai_control_api_stop(&s->ai_control_api);
+        sc_ai_control_api_join(&s->ai_control_api);
+    }
+    if (ai_control_api_initialized) {
+        sc_ai_control_api_destroy(&s->ai_control_api);
+    }
+    if (ai_frame_sink_initialized) {
+        sc_ai_frame_sink_destroy(&s->ai_frame_sink);
     }
 #endif
 

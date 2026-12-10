@@ -13,7 +13,7 @@
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 40
-#define SC_TOOLBAR_BTN_COUNT 18
+#define SC_TOOLBAR_BTN_COUNT 19
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 #define SC_TOAST_PATH_MAX 512
@@ -87,6 +87,7 @@ struct sc_toolbar {
     int selected_phone_icon; // index into phone icons
 
     sc_pid record_pid;
+    sc_pid ai_ui_pid; // AI WebUI helper (open_ui.sh), if spawned
 
     struct sc_device_info info;
 

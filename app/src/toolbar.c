@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <SDL3_ttf/SDL_ttf.h>
 #include <libavutil/frame.h>
@@ -54,6 +55,7 @@ enum sc_toolbar_action {
     SC_TB_OPACITY,
     SC_TB_INFO,
     SC_TB_SETTINGS,
+    SC_TB_AI,
     SC_TB_ADD,
 };
 
@@ -78,6 +80,7 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/opacity.png",
     "toolbar/info.png",
     "toolbar/settings.png",
+    "toolbar/ai.png",
     "toolbar/add.png",
 };
 
@@ -149,7 +152,7 @@ visual_index_kind(const struct sc_toolbar *tb, int visual,
         return -2;
     }
     if (visual < SC_TB_FIXED_BEFORE_CUSTOM) {
-        return visual; // SC_TB_COLLAPSE .. SC_TB_SETTINGS
+        return visual; // SC_TB_COLLAPSE .. SC_TB_AI
     }
     int custom_start = SC_TB_FIXED_BEFORE_CUSTOM;
     int custom_count = (int) tb->custom.count;
@@ -872,6 +875,132 @@ action_record_toggle(struct sc_toolbar *tb) {
     tb->record_pid = pid;
     tb->recording = true;
     LOGI("Recording started");
+}
+
+static char *
+path_dirname_inplace(char *path) {
+    char *slash = strrchr(path, '/');
+    if (!slash) {
+        // Relative single component (e.g. "x") → parent is cwd
+        path[0] = '.';
+        path[1] = '\0';
+        return path;
+    }
+    if (slash == path) {
+        // "/" only
+        path[1] = '\0';
+        return path;
+    }
+    *slash = '\0';
+    return path;
+}
+
+static char *
+make_absolute_path(const char *path) {
+    if (!path || !path[0]) {
+        return NULL;
+    }
+    if (path[0] == '/') {
+        return strdup(path);
+    }
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        return strdup(path);
+    }
+    char *out = NULL;
+    if (asprintf(&out, "%s/%s", cwd, path) < 0) {
+        return NULL;
+    }
+    return out;
+}
+
+static bool
+file_is_executable(const char *path) {
+    if (!path) {
+        return false;
+    }
+    return access(path, X_OK) == 0;
+}
+
+static char *
+resolve_ai_open_ui_script(void) {
+    char *env = sc_get_env("SCRCPY_AI_AGENT_DIR");
+    if (env && env[0]) {
+        char *abs = make_absolute_path(env);
+        free(env);
+        if (!abs) {
+            return NULL;
+        }
+        char *script = NULL;
+        if (asprintf(&script, "%s/open_ui.sh", abs) < 0) {
+            free(abs);
+            return NULL;
+        }
+        free(abs);
+        return script;
+    }
+
+    // From SCRCPY_SERVER_PATH=.../build/server/scrcpy-server
+    // → project_root/ai-agent/open_ui.sh  (up 3 levels from the file)
+    char *server = sc_get_env("SCRCPY_SERVER_PATH");
+    if (server && server[0]) {
+        char *p = make_absolute_path(server);
+        free(server);
+        if (!p) {
+            return NULL;
+        }
+        path_dirname_inplace(p); // .../server
+        path_dirname_inplace(p); // .../build (e.g. x)
+        path_dirname_inplace(p); // project root
+        char *script = NULL;
+        if (asprintf(&script, "%s/ai-agent/open_ui.sh", p) < 0) {
+            free(p);
+            return NULL;
+        }
+        free(p);
+        return script;
+    }
+
+    char *fallback = make_absolute_path("ai-agent/open_ui.sh");
+    return fallback ? fallback : strdup("ai-agent/open_ui.sh");
+}
+
+static void
+action_ai_assistant(struct sc_toolbar *tb) {
+    assert(tb);
+
+    char *script = resolve_ai_open_ui_script();
+    if (!script) {
+        LOG_OOM();
+        return;
+    }
+
+    if (!file_is_executable(script)) {
+        LOGE("AI assistant script not found or not executable: %s\n"
+             "Set SCRCPY_AI_AGENT_DIR to the ai-agent directory, or run:\n"
+             "  cd ai-agent && ./open_ui.sh",
+             script);
+        free(script);
+        return;
+    }
+
+    LOGI("Opening AI assistant via %s", script);
+
+    // Keep stderr so open_ui.sh errors appear in the scrcpy terminal.
+    const char *const argv[] = {"/bin/bash", script, NULL};
+    sc_pid pid;
+    enum sc_process_result r =
+        sc_process_execute(argv, &pid, SC_PROCESS_NO_STDOUT);
+    free(script);
+    if (r != SC_PROCESS_SUCCESS) {
+        LOGE("Could not start AI assistant (open_ui.sh). "
+             "Set SCRCPY_AI_AGENT_DIR or run: cd ai-agent && ./open_ui.sh");
+        return;
+    }
+
+    // Detach: open_ui.sh backgrounds the WebUI then opens the browser.
+    sc_process_close(pid);
+    (void) tb;
 }
 
 static void
@@ -2030,6 +2159,9 @@ activate_button(struct sc_toolbar *tb, int visual_index) {
                 open_settings_popup(tb);
             }
             break;
+        case SC_TB_AI:
+            action_ai_assistant(tb);
+            break;
         case SC_TB_ADD:
             if (tb->editor.open) {
                 sc_cb_editor_close(tb);
@@ -2054,6 +2186,7 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
     tb->hover_index = -1;
     tb->pressed_index = -1;
     tb->record_pid = SC_PROCESS_NONE;
+    tb->ai_ui_pid = SC_PROCESS_NONE;
 
     if (!tb->enabled) {
         return true;
@@ -2398,7 +2531,8 @@ sc_toolbar_render(struct sc_toolbar *tb) {
         if (!tb->collapsed
                 && (kind == SC_TB_COLLAPSE || kind == SC_TB_POWER
                     || kind == SC_TB_MENU
-                    || kind == SC_TB_SETTINGS)) {
+                    || kind == SC_TB_SETTINGS
+                    || kind == SC_TB_AI)) {
             float y = btn.y + btn.h + 3;
             SDL_SetRenderDrawColor(tb->renderer, 220, 224, 230, 255);
             SDL_RenderLine(tb->renderer, 10, y, SC_TOOLBAR_WIDTH - 10, y);

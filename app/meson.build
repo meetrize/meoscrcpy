@@ -142,6 +142,14 @@ if usb_support
     ]
 endif
 
+ai_api_support = get_option('ai_api')
+if ai_api_support
+    src += [
+        'src/ai_frame_sink.c',
+        'src/ai_control_api.c',
+    ]
+endif
+
 cc = meson.get_compiler('c')
 
 static = get_option('static')
@@ -242,6 +250,9 @@ conf.set('HAVE_VIDEOTOOLBOX', videotoolbox_support)
 
 # enable HID over AOA support (linux only)
 conf.set('HAVE_USB', usb_support)
+
+# enable local AI control HTTP API
+conf.set('HAVE_AI_API', ai_api_support)
 
 configure_file(configuration: conf, output: 'config.h')
 

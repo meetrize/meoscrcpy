@@ -1,0 +1,873 @@
+#include "ai_control_api.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <SDL3/SDL.h>
+
+#include "android/input.h"
+#include "android/keycodes.h"
+#include "control_msg.h"
+#include "util/log.h"
+#include "util/tick.h"
+
+#define SC_AI_HTTP_BUF_SIZE (64 * 1024)
+#define SC_AI_HTTP_MAX_BODY (16 * 1024)
+
+static uint64_t
+next_write_seq(struct sc_ai_control_api *api) {
+    sc_mutex_lock(&api->mutex);
+    uint64_t seq = ++api->write_seq;
+    sc_mutex_unlock(&api->mutex);
+    return seq;
+}
+
+static bool
+send_all(sc_socket socket, const void *buf, size_t len) {
+    return net_send_all(socket, buf, len) == (ssize_t) len;
+}
+
+static bool
+http_send_response(sc_socket socket, int status, const char *status_text,
+                   const char *content_type, const void *body, size_t body_len,
+                   const char *extra_headers) {
+    char header[1024];
+    int n = snprintf(header, sizeof(header),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "%s"
+                     "\r\n",
+                     status, status_text, content_type, body_len,
+                     extra_headers ? extra_headers : "");
+    if (n < 0 || (size_t) n >= sizeof(header)) {
+        return false;
+    }
+    if (!send_all(socket, header, (size_t) n)) {
+        return false;
+    }
+    if (body_len && body) {
+        return send_all(socket, body, body_len);
+    }
+    return true;
+}
+
+static bool
+http_send_json(sc_socket socket, int status, const char *status_text,
+               const char *json) {
+    return http_send_response(socket, status, status_text, "application/json",
+                              json, strlen(json), NULL);
+}
+
+static void
+json_escape(const char *in, char *out, size_t out_size) {
+    size_t j = 0;
+    for (size_t i = 0; in && in[i] && j + 2 < out_size; ++i) {
+        char c = in[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= out_size) {
+                break;
+            }
+            out[j++] = '\\';
+            out[j++] = c;
+        } else if ((unsigned char) c < 0x20) {
+            continue;
+        } else {
+            out[j++] = c;
+        }
+    }
+    out[j] = '\0';
+}
+
+static const char *
+find_header_value(const char *headers, const char *name) {
+    size_t name_len = strlen(name);
+    const char *p = headers;
+    while (p && *p) {
+        const char *line_end = strstr(p, "\r\n");
+        size_t line_len = line_end ? (size_t) (line_end - p) : strlen(p);
+        if (line_len >= name_len + 1
+                && !SDL_strncasecmp(p, name, name_len)
+                && p[name_len] == ':') {
+            const char *v = p + name_len + 1;
+            while (*v == ' ' || *v == '\t') {
+                ++v;
+            }
+            return v;
+        }
+        if (!line_end) {
+            break;
+        }
+        p = line_end + 2;
+    }
+    return NULL;
+}
+
+static bool
+check_auth(struct sc_ai_control_api *api, const char *headers) {
+    if (!api->token || !api->token[0]) {
+        return true;
+    }
+    const char *auth = find_header_value(headers, "Authorization");
+    if (!auth) {
+        return false;
+    }
+    // Value may include trailing \r from line; compare carefully
+    const char *prefix = "Bearer ";
+    size_t plen = strlen(prefix);
+    if (SDL_strncasecmp(auth, prefix, plen) != 0) {
+        return false;
+    }
+    const char *tok = auth + plen;
+    size_t tlen = strlen(api->token);
+    // Stop at CR
+    size_t got = 0;
+    while (tok[got] && tok[got] != '\r' && tok[got] != '\n') {
+        ++got;
+    }
+    return got == tlen && strncmp(tok, api->token, tlen) == 0;
+}
+
+static bool
+query_get_bool(const char *query, const char *key, bool *out) {
+    if (!query) {
+        return false;
+    }
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        if (!strncmp(p, key, klen) && p[klen] == '=') {
+            *out = p[klen + 1] == '1' || p[klen + 1] == 't'
+                || p[klen + 1] == 'T' || p[klen + 1] == 'y';
+            return true;
+        }
+        p = strchr(p, '&');
+        if (!p) {
+            break;
+        }
+        ++p;
+    }
+    return false;
+}
+
+static bool
+query_get_u64(const char *query, const char *key, uint64_t *out) {
+    if (!query) {
+        return false;
+    }
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        if (!strncmp(p, key, klen) && p[klen] == '=') {
+            *out = strtoull(p + klen + 1, NULL, 10);
+            return true;
+        }
+        p = strchr(p, '&');
+        if (!p) {
+            break;
+        }
+        ++p;
+    }
+    return false;
+}
+
+static bool
+json_get_number(const char *json, const char *key, double *out) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (!p) {
+        return false;
+    }
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) {
+        return false;
+    }
+    ++p;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool
+json_get_string(const char *json, const char *key, char *out, size_t out_size) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (!p) {
+        return false;
+    }
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) {
+        return false;
+    }
+    ++p;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    ++p;
+    size_t j = 0;
+    while (*p && *p != '"' && j + 1 < out_size) {
+        if (*p == '\\' && p[1]) {
+            ++p;
+        }
+        out[j++] = *p++;
+    }
+    out[j] = '\0';
+    return j > 0 || (p && *p == '"');
+}
+
+static bool
+push_touch(struct sc_ai_control_api *api, enum android_motionevent_action action,
+           int32_t x, int32_t y, struct sc_size screen_size, float pressure) {
+    if (!api->control_enabled || !api->controller) {
+        return false;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT,
+        .inject_touch_event = {
+            .action = action,
+            .pointer_id = SC_POINTER_ID_GENERIC_FINGER,
+            .position = {
+                .screen_size = screen_size,
+                .point = { .x = x, .y = y },
+            },
+            .pressure = pressure,
+            .action_button = 0,
+            .buttons = 0,
+        },
+    };
+    return sc_controller_push_msg(api->controller, &msg);
+}
+
+static bool
+inject_tap(struct sc_ai_control_api *api, int32_t x, int32_t y,
+           struct sc_size screen_size, uint32_t duration_ms) {
+    if (!push_touch(api, AMOTION_EVENT_ACTION_DOWN, x, y, screen_size, 1.f)) {
+        return false;
+    }
+    if (duration_ms > 0) {
+        SDL_Delay(duration_ms);
+    }
+    return push_touch(api, AMOTION_EVENT_ACTION_UP, x, y, screen_size, 0.f);
+}
+
+static bool
+inject_swipe(struct sc_ai_control_api *api, int32_t x1, int32_t y1, int32_t x2,
+             int32_t y2, struct sc_size screen_size, uint32_t duration_ms) {
+    if (duration_ms < 50) {
+        duration_ms = 50;
+    }
+    unsigned steps = duration_ms / 16;
+    if (steps < 2) {
+        steps = 2;
+    }
+    if (steps > 64) {
+        steps = 64;
+    }
+
+    if (!push_touch(api, AMOTION_EVENT_ACTION_DOWN, x1, y1, screen_size, 1.f)) {
+        return false;
+    }
+    for (unsigned i = 1; i < steps; ++i) {
+        int32_t x = x1 + (int32_t) ((int64_t) (x2 - x1) * (int) i / (int) steps);
+        int32_t y = y1 + (int32_t) ((int64_t) (y2 - y1) * (int) i / (int) steps);
+        if (!push_touch(api, AMOTION_EVENT_ACTION_MOVE, x, y, screen_size,
+                        1.f)) {
+            return false;
+        }
+        SDL_Delay(duration_ms / steps);
+    }
+    return push_touch(api, AMOTION_EVENT_ACTION_UP, x2, y2, screen_size, 0.f);
+}
+
+static bool
+inject_key_click(struct sc_ai_control_api *api, enum android_keycode keycode) {
+    if (!api->control_enabled || !api->controller) {
+        return false;
+    }
+    struct sc_control_msg down = {
+        .type = SC_CONTROL_MSG_TYPE_INJECT_KEYCODE,
+        .inject_keycode = {
+            .action = AKEY_EVENT_ACTION_DOWN,
+            .keycode = keycode,
+            .repeat = 0,
+            .metastate = 0,
+        },
+    };
+    struct sc_control_msg up = down;
+    up.inject_keycode.action = AKEY_EVENT_ACTION_UP;
+    return sc_controller_push_msg(api->controller, &down)
+        && sc_controller_push_msg(api->controller, &up);
+}
+
+static bool
+inject_text(struct sc_ai_control_api *api, const char *text) {
+    if (!api->control_enabled || !api->controller) {
+        return false;
+    }
+    char *copy = strdup(text);
+    if (!copy) {
+        LOG_OOM();
+        return false;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_INJECT_TEXT,
+        .inject_text = { .text = copy },
+    };
+    if (!sc_controller_push_msg(api->controller, &msg)) {
+        free(copy);
+        return false;
+    }
+    return true;
+}
+
+static bool
+parse_keycode(const char *body, enum android_keycode *out) {
+    double num = 0;
+    if (json_get_number(body, "keycode", &num)) {
+        *out = (enum android_keycode) (int) num;
+        return true;
+    }
+    char name[64];
+    if (!json_get_string(body, "keycode", name, sizeof(name))) {
+        return false;
+    }
+    if (!SDL_strcasecmp(name, "BACK")) {
+        *out = AKEYCODE_BACK;
+    } else if (!SDL_strcasecmp(name, "HOME")) {
+        *out = AKEYCODE_HOME;
+    } else if (!SDL_strcasecmp(name, "ENTER")) {
+        *out = AKEYCODE_ENTER;
+    } else if (!SDL_strcasecmp(name, "VOLUME_UP")) {
+        *out = AKEYCODE_VOLUME_UP;
+    } else if (!SDL_strcasecmp(name, "VOLUME_DOWN")) {
+        *out = AKEYCODE_VOLUME_DOWN;
+    } else if (!SDL_strcasecmp(name, "POWER")) {
+        *out = AKEYCODE_POWER;
+    } else if (!SDL_strcasecmp(name, "APP_SWITCH")) {
+        *out = AKEYCODE_APP_SWITCH;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static void
+handle_status(struct sc_ai_control_api *api, sc_socket client) {
+    char name_esc[128];
+    char serial_esc[128];
+    json_escape(api->device_name ? api->device_name : "", name_esc,
+                sizeof(name_esc));
+    json_escape(api->serial ? api->serial : "", serial_esc, sizeof(serial_esc));
+
+    uint64_t seq = 0;
+    struct sc_size size = {0};
+    sc_tick ts = 0;
+    bool have_frame =
+        sc_ai_frame_sink_get_info(api->frame_sink, &seq, &size, &ts);
+
+    char json[1024];
+    if (have_frame) {
+        snprintf(json, sizeof(json),
+                 "{\"ok\":true,\"device_name\":\"%s\",\"serial\":\"%s\","
+                 "\"control\":%s,\"video\":true,"
+                 "\"frame\":{\"width\":%u,\"height\":%u,\"seq\":%" PRIu64
+                 ",\"ts\":%" PRItick "},\"api_version\":1}",
+                 name_esc, serial_esc, api->control_enabled ? "true" : "false",
+                 size.width, size.height, seq, (sc_tick) SC_TICK_TO_MS(ts));
+    } else {
+        snprintf(json, sizeof(json),
+                 "{\"ok\":true,\"device_name\":\"%s\",\"serial\":\"%s\","
+                 "\"control\":%s,\"video\":true,\"frame\":null,"
+                 "\"api_version\":1}",
+                 name_esc, serial_esc,
+                 api->control_enabled ? "true" : "false");
+    }
+    http_send_json(client, 200, "OK", json);
+}
+
+static void
+handle_frame(struct sc_ai_control_api *api, sc_socket client,
+             const char *query) {
+    bool wait_new = false;
+    query_get_bool(query, "wait_new", &wait_new);
+    uint64_t since_seq = 0;
+    query_get_u64(query, "since_seq", &since_seq);
+    uint64_t timeout_ms = 5000;
+    query_get_u64(query, "timeout_ms", &timeout_ms);
+
+    uint8_t *jpeg = NULL;
+    size_t jpeg_size = 0;
+    uint64_t seq = 0;
+    struct sc_size size = {0};
+    sc_tick ts = 0;
+    bool ok = sc_ai_frame_sink_copy_jpeg(
+        api->frame_sink, &jpeg, &jpeg_size, &seq, &size, &ts, wait_new,
+        since_seq, SC_TICK_FROM_MS(timeout_ms));
+    if (!ok) {
+        http_send_json(client, 404, "Not Found",
+                       "{\"ok\":false,\"error\":\"NO_FRAME\","
+                       "\"message\":\"no frame available\"}");
+        return;
+    }
+
+    char extra[256];
+    snprintf(extra, sizeof(extra),
+             "X-Frame-Seq: %" PRIu64 "\r\n"
+             "X-Frame-Width: %u\r\n"
+             "X-Frame-Height: %u\r\n"
+             "X-Frame-Ts: %" PRItick "\r\n",
+             seq, size.width, size.height, (sc_tick) SC_TICK_TO_MS(ts));
+    http_send_response(client, 200, "OK", "image/jpeg", jpeg, jpeg_size, extra);
+    free(jpeg);
+}
+
+static void
+send_write_ok(sc_socket client, uint64_t seq) {
+    char json[128];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"seq\":%" PRIu64 ",\"ts\":%" PRItick "}", seq,
+             (sc_tick) SC_TICK_TO_MS(sc_tick_now()));
+    http_send_json(client, 200, "OK", json);
+}
+
+static void
+send_error(sc_socket client, int status, const char *code, const char *msg) {
+    char json[256];
+    char msg_esc[128];
+    json_escape(msg, msg_esc, sizeof(msg_esc));
+    snprintf(json, sizeof(json),
+             "{\"ok\":false,\"error\":\"%s\",\"message\":\"%s\",\"ts\":%" PRItick
+             "}",
+             code, msg_esc, (sc_tick) SC_TICK_TO_MS(sc_tick_now()));
+    const char *st = status == 401   ? "Unauthorized"
+                     : status == 400 ? "Bad Request"
+                     : status == 503 ? "Service Unavailable"
+                                     : "Error";
+    http_send_json(client, status, st, json);
+}
+
+static bool
+frame_size_or_error(struct sc_ai_control_api *api, sc_socket client,
+                    struct sc_size *out) {
+    uint64_t seq = 0;
+    sc_tick ts = 0;
+    if (!sc_ai_frame_sink_get_info(api->frame_sink, &seq, out, &ts)
+            || !out->width || !out->height) {
+        send_error(client, 404, "NO_FRAME", "no frame size yet");
+        return false;
+    }
+    return true;
+}
+
+static bool
+coords_in_bounds(struct sc_size size, int32_t x, int32_t y) {
+    return x >= 0 && y >= 0 && x < size.width && y < size.height;
+}
+
+static void
+handle_tap(struct sc_ai_control_api *api, sc_socket client, const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    struct sc_size size;
+    if (!frame_size_or_error(api, client, &size)) {
+        return;
+    }
+    double x = 0, y = 0, duration = 0;
+    if (!json_get_number(body, "x", &x) || !json_get_number(body, "y", &y)) {
+        send_error(client, 400, "BAD_REQUEST", "x and y required");
+        return;
+    }
+    json_get_number(body, "duration_ms", &duration);
+    int32_t ix = (int32_t) x;
+    int32_t iy = (int32_t) y;
+    if (!coords_in_bounds(size, ix, iy)) {
+        send_error(client, 400, "BAD_COORD", "x/y out of frame bounds");
+        return;
+    }
+    if (!inject_tap(api, ix, iy, size, (uint32_t) duration)) {
+        send_error(client, 503, "BUSY", "could not inject tap");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_swipe(struct sc_ai_control_api *api, sc_socket client, const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    struct sc_size size;
+    if (!frame_size_or_error(api, client, &size)) {
+        return;
+    }
+    double x1 = 0, y1 = 0, x2 = 0, y2 = 0, duration = 300;
+    if (!json_get_number(body, "x1", &x1) || !json_get_number(body, "y1", &y1)
+            || !json_get_number(body, "x2", &x2)
+            || !json_get_number(body, "y2", &y2)) {
+        send_error(client, 400, "BAD_REQUEST", "x1,y1,x2,y2 required");
+        return;
+    }
+    json_get_number(body, "duration_ms", &duration);
+    int32_t ix1 = (int32_t) x1, iy1 = (int32_t) y1;
+    int32_t ix2 = (int32_t) x2, iy2 = (int32_t) y2;
+    if (!coords_in_bounds(size, ix1, iy1) || !coords_in_bounds(size, ix2, iy2)) {
+        send_error(client, 400, "BAD_COORD", "coordinates out of bounds");
+        return;
+    }
+    if (!inject_swipe(api, ix1, iy1, ix2, iy2, size, (uint32_t) duration)) {
+        send_error(client, 503, "BUSY", "could not inject swipe");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_key(struct sc_ai_control_api *api, sc_socket client, const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    enum android_keycode keycode;
+    if (!parse_keycode(body, &keycode)) {
+        send_error(client, 400, "BAD_REQUEST", "keycode required");
+        return;
+    }
+    if (!inject_key_click(api, keycode)) {
+        send_error(client, 503, "BUSY", "could not inject key");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_text(struct sc_ai_control_api *api, sc_socket client, const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    char text[SC_CONTROL_MSG_INJECT_TEXT_MAX_LENGTH + 1];
+    if (!json_get_string(body, "text", text, sizeof(text))) {
+        send_error(client, 400, "BAD_REQUEST", "text required");
+        return;
+    }
+    if (!inject_text(api, text)) {
+        send_error(client, 503, "BUSY", "could not inject text");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_back(struct sc_ai_control_api *api, sc_socket client) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON,
+        .back_or_screen_on = { .action = AKEY_EVENT_ACTION_DOWN },
+    };
+    struct sc_control_msg up = msg;
+    up.back_or_screen_on.action = AKEY_EVENT_ACTION_UP;
+    if (!sc_controller_push_msg(api->controller, &msg)
+            || !sc_controller_push_msg(api->controller, &up)) {
+        send_error(client, 503, "BUSY", "could not inject back");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_home(struct sc_ai_control_api *api, sc_socket client) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    if (!inject_key_click(api, AKEYCODE_HOME)) {
+        send_error(client, 503, "BUSY", "could not inject home");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_app_start(struct sc_ai_control_api *api, sc_socket client,
+                 const char *body) {
+    if (!api->control_enabled) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    char name[256];
+    if (!json_get_string(body, "name", name, sizeof(name))
+            && !json_get_string(body, "package", name, sizeof(name))) {
+        send_error(client, 400, "BAD_REQUEST", "name or package required");
+        return;
+    }
+    char *copy = strdup(name);
+    if (!copy) {
+        LOG_OOM();
+        send_error(client, 503, "BUSY", "oom");
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_START_APP,
+        .start_app = { .name = copy },
+    };
+    if (!sc_controller_push_msg(api->controller, &msg)) {
+        free(copy);
+        send_error(client, 503, "BUSY", "could not start app");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
+handle_client(struct sc_ai_control_api *api, sc_socket client) {
+    char *buf = malloc(SC_AI_HTTP_BUF_SIZE);
+    if (!buf) {
+        LOG_OOM();
+        net_close(client);
+        return;
+    }
+
+    size_t got = 0;
+    while (got + 1 < SC_AI_HTTP_BUF_SIZE) {
+        ssize_t r = net_recv(client, buf + got, SC_AI_HTTP_BUF_SIZE - 1 - got);
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t) r;
+        buf[got] = '\0';
+        if (strstr(buf, "\r\n\r\n")) {
+            break;
+        }
+    }
+    buf[got] = '\0';
+
+    char method[16] = {0};
+    char target[512] = {0};
+    if (sscanf(buf, "%15s %511s", method, target) != 2) {
+        send_error(client, 400, "BAD_REQUEST", "malformed request");
+        free(buf);
+        net_close(client);
+        return;
+    }
+
+    char *headers = strstr(buf, "\r\n");
+    if (headers) {
+        headers += 2;
+    } else {
+        headers = buf + got;
+    }
+
+    if (!check_auth(api, headers)) {
+        send_error(client, 401, "UNAUTHORIZED", "invalid or missing token");
+        free(buf);
+        net_close(client);
+        return;
+    }
+
+    char *body = strstr(buf, "\r\n\r\n");
+    if (body) {
+        body += 4;
+    } else {
+        body = "";
+    }
+
+    // Content-Length may require reading more body bytes
+    const char *cl_hdr = find_header_value(headers, "Content-Length");
+    size_t content_length = cl_hdr ? (size_t) strtoul(cl_hdr, NULL, 10) : 0;
+    if (content_length > SC_AI_HTTP_MAX_BODY) {
+        send_error(client, 400, "BAD_REQUEST", "body too large");
+        free(buf);
+        net_close(client);
+        return;
+    }
+    size_t body_have = body ? strlen(body) : 0;
+    // Note: body may not be null-safe if binary; for our JSON APIs it is text.
+    while (body_have < content_length && got + 1 < SC_AI_HTTP_BUF_SIZE) {
+        ssize_t r = net_recv(client, buf + got, SC_AI_HTTP_BUF_SIZE - 1 - got);
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t) r;
+        buf[got] = '\0';
+        body = strstr(buf, "\r\n\r\n");
+        if (body) {
+            body += 4;
+            body_have = got - (size_t) (body - buf);
+        }
+    }
+
+    char path[512];
+    char *query = NULL;
+    snprintf(path, sizeof(path), "%s", target);
+    char *qmark = strchr(path, '?');
+    if (qmark) {
+        *qmark = '\0';
+        query = qmark + 1;
+    }
+
+    if (!strcmp(method, "GET") && !strcmp(path, "/v1/status")) {
+        handle_status(api, client);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/frame.jpg")) {
+        handle_frame(api, client, query);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/tap")) {
+        handle_tap(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/swipe")) {
+        handle_swipe(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/key")) {
+        handle_key(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/text")) {
+        handle_text(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/back")) {
+        handle_back(api, client);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/input/home")) {
+        handle_home(api, client);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/app/start")) {
+        handle_app_start(api, client, body ? body : "");
+    } else if (!strcmp(method, "OPTIONS")) {
+        http_send_response(client, 204, "No Content", "text/plain", NULL, 0,
+                           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                           "Access-Control-Allow-Headers: Authorization, "
+                           "Content-Type\r\n");
+    } else {
+        send_error(client, 404, "BAD_REQUEST", "unknown path");
+    }
+
+    free(buf);
+    net_close(client);
+}
+
+static int
+run_ai_control_api(void *userdata) {
+    struct sc_ai_control_api *api = userdata;
+
+    for (;;) {
+        sc_mutex_lock(&api->mutex);
+        bool stopped = api->stopped;
+        sc_mutex_unlock(&api->mutex);
+        if (stopped) {
+            break;
+        }
+
+        sc_socket client = net_accept(api->server_socket);
+        if (client == SC_SOCKET_NONE) {
+            break;
+        }
+        handle_client(api, client);
+    }
+    return 0;
+}
+
+bool
+sc_ai_control_api_init(struct sc_ai_control_api *api,
+                       const struct sc_ai_control_api_params *params) {
+    assert(params);
+    assert(params->frame_sink);
+    assert(params->bind_port);
+
+    *api = (struct sc_ai_control_api) {0};
+    api->frame_sink = params->frame_sink;
+    api->controller = params->controller;
+    api->control_enabled = params->control_enabled;
+    api->device_name = params->device_name;
+    api->serial = params->serial;
+    api->bind_addr = params->bind_addr ? params->bind_addr : IPV4_LOCALHOST;
+    api->bind_port = params->bind_port;
+    api->server_socket = SC_SOCKET_NONE;
+
+    if (params->token && params->token[0]) {
+        api->token = strdup(params->token);
+        if (!api->token) {
+            LOG_OOM();
+            return false;
+        }
+    }
+
+    if (!sc_mutex_init(&api->mutex)) {
+        free(api->token);
+        return false;
+    }
+    return true;
+}
+
+bool
+sc_ai_control_api_start(struct sc_ai_control_api *api) {
+    api->server_socket = net_socket();
+    if (api->server_socket == SC_SOCKET_NONE) {
+        LOGE("AI API: could not create socket");
+        return false;
+    }
+
+    if (!net_listen(api->server_socket, api->bind_addr, api->bind_port, 4)) {
+        LOGE("AI API: could not listen on port %" PRIu16, api->bind_port);
+        net_close(api->server_socket);
+        api->server_socket = SC_SOCKET_NONE;
+        return false;
+    }
+
+    if (!sc_thread_create(&api->thread, run_ai_control_api, "scrcpy-ai-api",
+                          api)) {
+        LOGE("AI API: could not start thread");
+        net_close(api->server_socket);
+        api->server_socket = SC_SOCKET_NONE;
+        return false;
+    }
+
+    char ip[16];
+    // bind_addr is host-order uint32
+    uint32_t a = api->bind_addr;
+    snprintf(ip, sizeof(ip), "%u.%u.%u.%u", (a >> 24) & 0xff, (a >> 16) & 0xff,
+             (a >> 8) & 0xff, a & 0xff);
+    LOGI("AI control API listening on http://%s:%" PRIu16, ip, api->bind_port);
+    return true;
+}
+
+void
+sc_ai_control_api_stop(struct sc_ai_control_api *api) {
+    sc_mutex_lock(&api->mutex);
+    api->stopped = true;
+    sc_mutex_unlock(&api->mutex);
+    if (api->server_socket != SC_SOCKET_NONE) {
+        net_interrupt(api->server_socket);
+    }
+}
+
+void
+sc_ai_control_api_join(struct sc_ai_control_api *api) {
+    if (api->server_socket != SC_SOCKET_NONE) {
+        sc_thread_join(&api->thread, NULL);
+    }
+}
+
+void
+sc_ai_control_api_destroy(struct sc_ai_control_api *api) {
+    if (api->server_socket != SC_SOCKET_NONE) {
+        net_close(api->server_socket);
+        api->server_socket = SC_SOCKET_NONE;
+    }
+    free(api->token);
+    api->token = NULL;
+    sc_mutex_destroy(&api->mutex);
+}

@@ -321,6 +321,14 @@ struct scrcpy_options {
     const char *v4l2_device;
     sc_tick v4l2_buffer;
 #endif
+#ifdef HAVE_AI_API
+    bool ai_api_enabled;
+    uint32_t ai_api_addr; // host-order IPv4, default localhost
+    uint16_t ai_api_port;
+    const char *ai_api_token;
+    uint8_t ai_jpeg_quality; // 1-100
+    unsigned ai_max_fps; // 0 = unlimited
+#endif
 #ifdef HAVE_USB
     bool otg;
 #endif

@@ -7,7 +7,8 @@
 
 #include "trait/frame_sink.h"
 
-#define SC_FRAME_SOURCE_MAX_SINKS 2
+/* screen + v4l2 + ai (+ headroom) may attach to the same decoder source */
+#define SC_FRAME_SOURCE_MAX_SINKS 4
 
 /**
  * Frame source trait

@@ -527,3 +527,14 @@ on `+`, _Remote_, and fill the form:
  - Port: `5005`
 
 Then click on _Debug_.
+
+
+## AI control (design)
+
+Design docs for optional AI-driven control (local HTTP/WS API + sidecar agent)
+live under [ai/](ai/README.md):
+
+ - [research](ai/research.md)
+ - [design](ai/design.md)
+ - [API draft](ai/api.md)
+ - [development plan](ai/development-plan.md)

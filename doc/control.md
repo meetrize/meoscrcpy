@@ -1,5 +1,8 @@
 # Control
 
+For the planned AI sidecar (frame sink + local control API + agent), see
+[ai/](ai/README.md).
+
 ## Read-only
 
 To disable controls (everything which can interact with the device: input keys,

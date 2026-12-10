@@ -11,6 +11,7 @@ then
     exit 1
 fi
 
+ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILDDIR="$1"
 shift
 
@@ -20,6 +21,10 @@ then
     exit 1
 fi
 
-SCRCPY_ICON_DIR="app/data" \
-SCRCPY_SERVER_PATH="$BUILDDIR/server/scrcpy-server" \
-"$BUILDDIR/app/scrcpy" "$@"
+BUILDDIR_ABS="$(cd "$BUILDDIR" && pwd)"
+
+export SCRCPY_ICON_DIR="${SCRCPY_ICON_DIR:-$ROOT/app/data}"
+export SCRCPY_SERVER_PATH="${SCRCPY_SERVER_PATH:-$BUILDDIR_ABS/server/scrcpy-server}"
+export SCRCPY_AI_AGENT_DIR="${SCRCPY_AI_AGENT_DIR:-$ROOT/ai-agent}"
+
+exec "$BUILDDIR_ABS/app/scrcpy" "$@"

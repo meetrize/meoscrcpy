@@ -112,6 +112,10 @@ enum {
     OPT_IGNORE_VIDEO_ENCODER_CONSTRAINTS,
     OPT_NO_TERMINAL_TITLE,
     OPT_HWDEC,
+    OPT_AI_API,
+    OPT_AI_TOKEN,
+    OPT_AI_JPEG_QUALITY,
+    OPT_AI_MAX_FPS,
 };
 
 struct sc_option {
@@ -963,6 +967,36 @@ static const struct sc_option options[] = {
 #else
                 "Default is info.",
 #endif
+    },
+    {
+        .longopt_id = OPT_AI_API,
+        .longopt = "ai-api",
+        .argdesc = "ip:port",
+        .text = "Enable the local AI control HTTP API "
+                "(frame snapshots + input injection).\n"
+                "Bind address must be localhost "
+                "(e.g. 127.0.0.1:27184 or :27184).\n"
+                "See doc/ai/api.md.",
+    },
+    {
+        .longopt_id = OPT_AI_TOKEN,
+        .longopt = "ai-token",
+        .argdesc = "token",
+        .text = "Optional Bearer token required by the AI control API.",
+    },
+    {
+        .longopt_id = OPT_AI_JPEG_QUALITY,
+        .longopt = "ai-jpeg-quality",
+        .argdesc = "value",
+        .text = "JPEG quality for AI frame snapshots (1-100).\n"
+                "Default is 80.",
+    },
+    {
+        .longopt_id = OPT_AI_MAX_FPS,
+        .longopt = "ai-max-fps",
+        .argdesc = "value",
+        .text = "Max rate at which the AI frame sink accepts frames.\n"
+                "Default is 5. Use 0 for unlimited.",
     },
     {
         .longopt_id = OPT_V4L2_SINK,
@@ -2018,6 +2052,54 @@ parse_port(const char *optarg, uint16_t *port) {
     return true;
 }
 
+#ifdef HAVE_AI_API
+static bool
+parse_ai_api(const char *optarg, uint32_t *addr, uint16_t *port) {
+    // Accept:
+    //   127.0.0.1:27184
+    //   :27184
+    //   27184
+    assert(optarg);
+    assert(addr);
+    assert(port);
+
+    *addr = IPV4_LOCALHOST;
+
+    const char *colon = strrchr(optarg, ':');
+    const char *port_str;
+    if (!colon) {
+        port_str = optarg;
+    } else {
+        port_str = colon + 1;
+        size_t host_len = (size_t) (colon - optarg);
+        if (host_len > 0) {
+            char host[64];
+            if (host_len >= sizeof(host)) {
+                LOGE("Invalid --ai-api host");
+                return false;
+            }
+            memcpy(host, optarg, host_len);
+            host[host_len] = '\0';
+            if (!net_parse_ipv4(host, addr)) {
+                LOGE("Invalid --ai-api host (IPv4 expected): %s", host);
+                return false;
+            }
+            // Security: only allow loopback
+            if (*addr != IPV4_LOCALHOST) {
+                LOGE("--ai-api must bind to 127.0.0.1 (got %s)", host);
+                return false;
+            }
+        }
+    }
+
+    if (!parse_port(port_str, port) || !*port) {
+        LOGE("Invalid --ai-api port: %s", port_str);
+        return false;
+    }
+    return true;
+}
+#endif
+
 static enum sc_record_format
 guess_record_format(const char *filename) {
     const char *dot = strrchr(filename, '.');
@@ -2833,6 +2915,56 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
                 LOGE("OTG mode (--otg) is disabled.");
                 return false;
 #endif
+            case OPT_AI_API:
+#ifdef HAVE_AI_API
+                if (!parse_ai_api(optarg, &opts->ai_api_addr,
+                                  &opts->ai_api_port)) {
+                    return false;
+                }
+                opts->ai_api_enabled = true;
+                break;
+#else
+                LOGE("AI API (--ai-api) is disabled in this build.");
+                return false;
+#endif
+            case OPT_AI_TOKEN:
+#ifdef HAVE_AI_API
+                opts->ai_api_token = optarg;
+                break;
+#else
+                LOGE("AI API (--ai-token) is disabled in this build.");
+                return false;
+#endif
+            case OPT_AI_JPEG_QUALITY:
+#ifdef HAVE_AI_API
+            {
+                long value;
+                if (!parse_integer_arg(optarg, &value, false, 1, 100,
+                                       "ai-jpeg-quality")) {
+                    return false;
+                }
+                opts->ai_jpeg_quality = (uint8_t) value;
+                break;
+            }
+#else
+                LOGE("AI API (--ai-jpeg-quality) is disabled in this build.");
+                return false;
+#endif
+            case OPT_AI_MAX_FPS:
+#ifdef HAVE_AI_API
+            {
+                long value;
+                if (!parse_integer_arg(optarg, &value, false, 0, 120,
+                                       "ai-max-fps")) {
+                    return false;
+                }
+                opts->ai_max_fps = (unsigned) value;
+                break;
+            }
+#else
+                LOGE("AI API (--ai-max-fps) is disabled in this build.");
+                return false;
+#endif
             case OPT_V4L2_SINK:
 #ifdef HAVE_V4L2
                 opts->v4l2_device = optarg;
@@ -3040,11 +3172,15 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
 
     bool otg = false;
     bool v4l2 = false;
+    bool ai_api = false;
 #ifdef HAVE_USB
     otg = opts->otg;
 #endif
 #ifdef HAVE_V4L2
     v4l2 = !!opts->v4l2_device;
+#endif
+#ifdef HAVE_AI_API
+    ai_api = opts->ai_api_enabled;
 #endif
 
     if (!opts->window) {
@@ -3065,8 +3201,9 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
     }
 
     if (opts->video && !opts->video_playback && !opts->record_filename
-            && !v4l2) {
-        LOGI("No video playback, no recording, no V4L2 sink: video disabled");
+            && !v4l2 && !ai_api) {
+        LOGI("No video playback, no recording, no V4L2/AI sink: video "
+             "disabled");
         opts->video = false;
     }
 
@@ -3112,8 +3249,26 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
             }
             LOGI("V4L2 sink enabled, hardware decoding disabled");
             opts->hwdec_mode = SC_HWDEC_MODE_DISABLED;
+        } else if (ai_api) {
+            if (opts->hwdec_mode != SC_HWDEC_MODE_AUTO) {
+                LOGE("Hardware decoding is not compatible with --ai-api");
+                return false;
+            }
+            LOGI("AI API enabled, hardware decoding disabled");
+            opts->hwdec_mode = SC_HWDEC_MODE_DISABLED;
         }
     }
+
+#ifdef HAVE_AI_API
+    if (ai_api && !opts->video) {
+        LOGE("--ai-api requires video");
+        return false;
+    }
+    if (opts->ai_api_token && !opts->ai_api_enabled) {
+        LOGE("--ai-token requires --ai-api");
+        return false;
+    }
+#endif
 
 #ifdef HAVE_V4L2
     if (v4l2) {
