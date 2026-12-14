@@ -17,6 +17,7 @@
 #include "android/input.h"
 #include "android/keycodes.h"
 #include "adb/adb.h"
+#include "adb/adb_device.h"
 #include "config.h"
 #include "control_msg.h"
 #include "custom_button_ui.h"
@@ -27,6 +28,7 @@
 #include "ui/settings_imgui.h"
 #include "util/env.h"
 #include "util/file.h"
+#include "util/intr.h"
 #include "util/log.h"
 #include "util/process.h"
 #include "util/sdl.h"
@@ -55,6 +57,7 @@ enum sc_toolbar_action {
     SC_TB_OPACITY,
     SC_TB_INFO,
     SC_TB_SETTINGS,
+    SC_TB_DEVICES,
     SC_TB_AI,
     SC_TB_ADD,
 };
@@ -80,6 +83,7 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/opacity.png",
     "toolbar/info.png",
     "toolbar/settings.png",
+    "toolbar/devices.png",
     "toolbar/ai.png",
     "toolbar/add.png",
 };
@@ -113,6 +117,9 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 #define SC_TB_INFO_H 340
 #define SC_TB_SETTINGS_W 360
 #define SC_TB_SETTINGS_H 420
+#define SC_TB_DEVICES_W 320
+#define SC_TB_DEVICES_ROW_H 48
+#define SC_TB_DEVICES_PAD 12
 #define SC_TB_TOAST_W 460
 #define SC_TB_TOAST_H 68
 #define SC_TB_TOAST_TTL_MS 2000
@@ -376,7 +383,15 @@ static char *resolve_icon_path(const char *relative);
 static void close_opacity_popup(struct sc_toolbar *tb);
 static void close_info_popup(struct sc_toolbar *tb);
 static void close_settings_popup(struct sc_toolbar *tb);
+static void close_devices_popup(struct sc_toolbar *tb);
 static void close_toast(struct sc_toolbar *tb);
+static void open_devices_popup(struct sc_toolbar *tb);
+static void render_devices_popup(struct sc_toolbar *tb);
+static void refresh_devices_list(struct sc_toolbar *tb);
+static void connect_selected_device(struct sc_toolbar *tb, int index);
+static uint32_t popup_window_flags(struct sc_toolbar *tb);
+static void popup_initial_position(struct sc_toolbar *tb, int popup_w,
+                                   int popup_h, int *out_x, int *out_y);
 static void open_screenshot_toast(struct sc_toolbar *tb, const char *path);
 static void render_toast(struct sc_toolbar *tb);
 static SDL_FRect toast_open_button_rect(void);
@@ -1054,6 +1069,9 @@ action_pin_toggle(struct sc_toolbar *tb) {
     if (tb->info_window) {
         SDL_SetWindowAlwaysOnTop(tb->info_window, tb->always_on_top);
     }
+    if (tb->devices_window) {
+        SDL_SetWindowAlwaysOnTop(tb->devices_window, tb->always_on_top);
+    }
     LOGI("Always on top %s", tb->always_on_top ? "enabled" : "disabled");
 }
 
@@ -1557,6 +1575,283 @@ close_info_popup(struct sc_toolbar *tb) {
 }
 
 static void
+close_devices_popup(struct sc_toolbar *tb) {
+    if (tb->devices_renderer) {
+        SDL_DestroyRenderer(tb->devices_renderer);
+        tb->devices_renderer = NULL;
+    }
+    if (tb->devices_window) {
+        SDL_DestroyWindow(tb->devices_window);
+        tb->devices_window = NULL;
+    }
+    tb->show_devices_panel = false;
+    tb->devices_hover = -1;
+}
+
+static int
+devices_popup_height(const struct sc_toolbar *tb) {
+    int rows = tb->devices_count > 0 ? tb->devices_count : 1;
+    int h = SC_TB_DEVICES_PAD + 28 + rows * SC_TB_DEVICES_ROW_H
+          + SC_TB_DEVICES_PAD + 28;
+    if (h < 120) {
+        h = 120;
+    }
+    if (h > 520) {
+        h = 520;
+    }
+    return h;
+}
+
+static int
+devices_hit_row(const struct sc_toolbar *tb, float x, float y) {
+    if (x < SC_TB_DEVICES_PAD
+            || x >= SC_TB_DEVICES_W - SC_TB_DEVICES_PAD) {
+        return -1;
+    }
+    float top = (float) SC_TB_DEVICES_PAD + 28.0f;
+    if (y < top) {
+        return -1;
+    }
+    int row = (int) ((y - top) / (float) SC_TB_DEVICES_ROW_H);
+    if (row < 0 || row >= tb->devices_count) {
+        return -1;
+    }
+    return row;
+}
+
+static void
+refresh_devices_list(struct sc_toolbar *tb) {
+    tb->devices_count = 0;
+    tb->devices_hover = -1;
+
+    struct sc_intr intr;
+    if (!sc_intr_init(&intr)) {
+        LOGW("Could not init interruptor for adb devices");
+        return;
+    }
+
+    struct sc_vec_adb_devices vec = SC_VECTOR_INITIALIZER;
+    bool ok = sc_adb_list_devices(&intr, 0, &vec);
+    sc_intr_destroy(&intr);
+    if (!ok) {
+        LOGW("Could not list adb devices");
+        sc_adb_devices_destroy(&vec);
+        return;
+    }
+
+    for (size_t i = 0; i < vec.size && tb->devices_count < SC_TB_DEVICES_MAX;
+         ++i) {
+        const struct sc_adb_device *d = &vec.data[i];
+        if (!d->serial || !d->serial[0]) {
+            continue;
+        }
+        int idx = tb->devices_count++;
+        snprintf(tb->devices[idx].serial, sizeof(tb->devices[idx].serial),
+                 "%s", d->serial);
+        snprintf(tb->devices[idx].model, sizeof(tb->devices[idx].model), "%s",
+                 d->model && d->model[0] ? d->model : "未知型号");
+        snprintf(tb->devices[idx].state, sizeof(tb->devices[idx].state), "%s",
+                 d->state && d->state[0] ? d->state : "?");
+        tb->devices[idx].current =
+            tb->serial && !strcmp(tb->serial, d->serial);
+        tb->devices[idx].connectable =
+            d->state && !strcmp(d->state, "device");
+    }
+
+    sc_adb_devices_destroy(&vec);
+}
+
+static void
+connect_selected_device(struct sc_toolbar *tb, int index) {
+    if (index < 0 || index >= tb->devices_count) {
+        return;
+    }
+    const char *serial = tb->devices[index].serial;
+    if (!serial[0]) {
+        return;
+    }
+    if (tb->devices[index].current) {
+        LOGI("Device %s is already connected in this window", serial);
+        return;
+    }
+    if (!tb->devices[index].connectable) {
+        LOGW("Device %s is not ready (state=%s)", serial,
+             tb->devices[index].state);
+        return;
+    }
+
+    char *exe = sc_file_get_executable_path();
+    if (!exe) {
+        LOGE("Could not resolve scrcpy executable path");
+        return;
+    }
+
+    char title[128];
+    if (tb->devices[index].model[0]
+            && strcmp(tb->devices[index].model, "未知型号") != 0) {
+        snprintf(title, sizeof(title), "%s", tb->devices[index].model);
+    } else {
+        snprintf(title, sizeof(title), "%s", serial);
+    }
+    // Strip characters that would break the shell command quoting.
+    for (char *p = title; *p; ++p) {
+        if (*p == '"' || *p == '`' || *p == '$' || *p == '\\') {
+            *p = ' ';
+        }
+    }
+
+    // Launch in the background via a short-lived shell so this window never
+    // waits on the new long-lived scrcpy (sc_process_close = waitpid).
+    // Also omit --ai-api to avoid clashing with this window's AI port.
+    char *cmd = NULL;
+    int n = asprintf(&cmd,
+                     "\"%s\" -s \"%s\" --window-title=\"%s\" --stay-awake "
+                     ">/dev/null 2>&1 &",
+                     exe, serial, title);
+    free(exe);
+    if (n < 0 || !cmd) {
+        LOG_OOM();
+        return;
+    }
+
+    LOGI("Connecting to device %s via new scrcpy instance", serial);
+    const char *const argv[] = {"/bin/sh", "-c", cmd, NULL};
+    sc_pid pid;
+    enum sc_process_result r =
+        sc_process_execute(argv, &pid,
+                           SC_PROCESS_NO_STDOUT | SC_PROCESS_NO_STDERR);
+    free(cmd);
+    if (r != SC_PROCESS_SUCCESS) {
+        LOGE("Could not start scrcpy for device %s", serial);
+        return;
+    }
+    // Only waits for /bin/sh (exits immediately after backgrounding).
+    sc_process_close(pid);
+}
+
+static void
+open_devices_popup(struct sc_toolbar *tb) {
+    close_opacity_popup(tb);
+    close_info_popup(tb);
+    close_settings_popup(tb);
+    refresh_devices_list(tb);
+
+    int h = devices_popup_height(tb);
+    if (tb->devices_window) {
+        SDL_SetWindowSize(tb->devices_window, SC_TB_DEVICES_W, h);
+        SDL_RaiseWindow(tb->devices_window);
+        tb->show_devices_panel = true;
+        render_devices_popup(tb);
+        return;
+    }
+
+    int x, y;
+    popup_initial_position(tb, SC_TB_DEVICES_W, h, &x, &y);
+
+    tb->devices_window =
+        sc_sdl_create_window("设备列表", x, y, SC_TB_DEVICES_W, h,
+                             popup_window_flags(tb));
+    if (!tb->devices_window) {
+        LOGW("Could not create devices popup: %s", SDL_GetError());
+        return;
+    }
+    tb->devices_renderer = SDL_CreateRenderer(tb->devices_window, NULL);
+    if (!tb->devices_renderer) {
+        LOGW("Could not create devices renderer: %s", SDL_GetError());
+        close_devices_popup(tb);
+        return;
+    }
+    tb->show_devices_panel = true;
+    tb->devices_hover = -1;
+    render_devices_popup(tb);
+}
+
+static void
+render_devices_popup(struct sc_toolbar *tb) {
+    if (!tb->devices_window || !tb->devices_renderer) {
+        return;
+    }
+
+    int ww, wh;
+    SDL_GetWindowSize(tb->devices_window, &ww, &wh);
+
+    SDL_Renderer *r = tb->devices_renderer;
+    float scale = SDL_GetWindowPixelDensity(tb->devices_window);
+    if (scale == 0) {
+        scale = 1.0f;
+    }
+    SDL_SetRenderScale(r, scale, scale);
+
+    SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+    SDL_RenderClear(r);
+    SDL_SetRenderDrawColor(r, 180, 180, 180, 255);
+    SDL_FRect border = {0, 0, (float) ww, (float) wh};
+    SDL_RenderRect(r, &border);
+
+    SDL_Color title_c = {20, 20, 20, 255};
+    SDL_Color fg = {40, 40, 40, 255};
+    SDL_Color muted = {120, 120, 120, 255};
+    SDL_Color accent = {66, 133, 244, 255};
+    float x = (float) SC_TB_DEVICES_PAD;
+    float y = (float) SC_TB_DEVICES_PAD;
+
+    render_text_line(tb, r, "已连接设备", x, y, title_c);
+    y += 28.0f;
+
+    if (tb->devices_count == 0) {
+        render_text_line(tb, r, "未检测到设备", x, y, muted);
+        SDL_RenderPresent(r);
+        return;
+    }
+
+    for (int i = 0; i < tb->devices_count; ++i) {
+        bool hover = (i == tb->devices_hover);
+        bool current = tb->devices[i].current;
+        SDL_FRect row = {
+            (float) SC_TB_DEVICES_PAD - 4.0f,
+            y,
+            (float) ww - 2.0f * SC_TB_DEVICES_PAD + 8.0f,
+            (float) SC_TB_DEVICES_ROW_H - 4.0f,
+        };
+        if (current) {
+            SDL_SetRenderDrawColor(r, 232, 240, 254, 255);
+            SDL_RenderFillRect(r, &row);
+        } else if (hover) {
+            SDL_SetRenderDrawColor(r, 245, 247, 250, 255);
+            SDL_RenderFillRect(r, &row);
+        }
+
+        char line1[128];
+        snprintf(line1, sizeof(line1), "%s%s", tb->devices[i].model,
+                 current ? "  (当前)" : "");
+        render_text_line(tb, r, line1, x, y + 4.0f,
+                         current ? accent : fg);
+
+        char line2[160];
+        snprintf(line2, sizeof(line2), "%s  ·  %s", tb->devices[i].serial,
+                 tb->devices[i].state);
+        render_text_line(tb, r, line2, x, y + 24.0f, muted);
+
+        if (!tb->devices[i].connectable && !current) {
+            render_text_line(tb, r, "不可用",
+                             (float) ww - SC_TB_DEVICES_PAD - 48.0f,
+                             y + 12.0f, muted);
+        } else if (!current) {
+            render_text_line(tb, r, "连接",
+                             (float) ww - SC_TB_DEVICES_PAD - 36.0f,
+                             y + 12.0f, accent);
+        }
+
+        y += (float) SC_TB_DEVICES_ROW_H;
+    }
+
+    render_text_line(tb, r, "点击设备可新开窗口连接", x,
+                     (float) wh - SC_TB_DEVICES_PAD - 18.0f, muted);
+
+    SDL_RenderPresent(r);
+}
+
+static void
 close_settings_popup(struct sc_toolbar *tb) {
     stop_title_editing(tb);
     sc_settings_imgui_close(tb);
@@ -1830,6 +2125,7 @@ static void
 open_opacity_popup(struct sc_toolbar *tb) {
     close_info_popup(tb);
     close_settings_popup(tb);
+    close_devices_popup(tb);
     if (tb->opacity_window) {
         SDL_RaiseWindow(tb->opacity_window);
         return;
@@ -1860,6 +2156,7 @@ static void
 open_info_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_settings_popup(tb);
+    close_devices_popup(tb);
     refresh_device_info(tb);
 
     if (tb->info_window) {
@@ -1916,6 +2213,7 @@ static void
 open_settings_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
+    close_devices_popup(tb);
     if (!sc_settings_imgui_open(tb)) {
         LOGW("Could not open settings (ImGui)");
     }
@@ -2094,6 +2392,7 @@ activate_button(struct sc_toolbar *tb, int visual_index) {
                 close_opacity_popup(tb);
                 close_info_popup(tb);
                 close_settings_popup(tb);
+                close_devices_popup(tb);
                 close_toast(tb);
                 sc_cb_editor_close(tb);
             }
@@ -2159,6 +2458,13 @@ activate_button(struct sc_toolbar *tb, int visual_index) {
                 open_settings_popup(tb);
             }
             break;
+        case SC_TB_DEVICES:
+            if (tb->show_devices_panel) {
+                close_devices_popup(tb);
+            } else {
+                open_devices_popup(tb);
+            }
+            break;
         case SC_TB_AI:
             action_ai_assistant(tb);
             break;
@@ -2185,6 +2491,7 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
     tb->opacity = 1.0f;
     tb->hover_index = -1;
     tb->pressed_index = -1;
+    tb->devices_hover = -1;
     tb->record_pid = SC_PROCESS_NONE;
     tb->ai_ui_pid = SC_PROCESS_NONE;
 
@@ -2323,6 +2630,7 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
     close_settings_popup(tb);
+    close_devices_popup(tb);
     close_toast(tb);
     sc_cb_editor_close(tb);
     sc_cb_editor_destroy(&tb->editor);
@@ -2470,6 +2778,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                    || (kind == SC_TB_OPACITY && tb->show_opacity_slider)
                    || (kind == SC_TB_INFO && tb->show_info_panel)
                    || (kind == SC_TB_SETTINGS && tb->show_settings_panel)
+                   || (kind == SC_TB_DEVICES && tb->show_devices_panel)
                    || (kind == SC_TB_ADD && tb->editor.open)
                    || (kind == -1 && tb->macro_play.phase != SC_MACRO_PLAY_IDLE
                        && tb->macro_play.button_index == custom_index);
@@ -2532,6 +2841,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                 && (kind == SC_TB_COLLAPSE || kind == SC_TB_POWER
                     || kind == SC_TB_MENU
                     || kind == SC_TB_SETTINGS
+                    || kind == SC_TB_DEVICES
                     || kind == SC_TB_AI)) {
             float y = btn.y + btn.h + 3;
             SDL_SetRenderDrawColor(tb->renderer, 220, 224, 230, 255);
@@ -2544,6 +2854,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
     render_opacity_popup(tb);
     render_info_popup(tb);
     render_settings_popup(tb);
+    render_devices_popup(tb);
     render_toast(tb);
     sc_cb_editor_render(tb);
 }
@@ -2642,6 +2953,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         tb->settings_window ? SDL_GetWindowID(tb->settings_window) : 0;
     SDL_WindowID toast_id =
         tb->toast_window ? SDL_GetWindowID(tb->toast_window) : 0;
+    SDL_WindowID devices_id =
+        tb->devices_window ? SDL_GetWindowID(tb->devices_window) : 0;
 
     // Keep docked / stacking in sync with the main window
     if (tb->screen && tb->screen->window) {
@@ -2674,6 +2987,11 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         }
         if (wid == info_id) {
             close_info_popup(tb);
+            sc_toolbar_render(tb);
+            return true;
+        }
+        if (wid == devices_id) {
+            close_devices_popup(tb);
             sc_toolbar_render(tb);
             return true;
         }
@@ -2756,9 +3074,19 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 render_opacity_popup(tb);
                 return true;
             }
+            if (wid == devices_id) {
+                int prev = tb->devices_hover;
+                tb->devices_hover =
+                    devices_hit_row(tb, event->motion.x, event->motion.y);
+                if (prev != tb->devices_hover) {
+                    render_devices_popup(tb);
+                }
+                return true;
+            }
             if (wid != tb_id) {
                 return wid == opacity_id || wid == info_id
-                    || wid == settings_id || wid == toast_id;
+                    || wid == settings_id || wid == toast_id
+                    || wid == devices_id;
             }
             int prev = tb->hover_index;
             tb->hover_index =
@@ -2834,6 +3162,17 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
             if (wid == info_id) {
                 return true;
             }
+            if (wid == devices_id) {
+                int row =
+                    devices_hit_row(tb, event->button.x, event->button.y);
+                if (row >= 0) {
+                    connect_selected_device(tb, row);
+                    // Close popup so focus returns to the live mirror window.
+                    close_devices_popup(tb);
+                    sc_toolbar_render(tb);
+                }
+                return true;
+            }
             if (wid == settings_id) {
                 float x = event->button.x;
                 float y = event->button.y;
@@ -2888,7 +3227,7 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 return wid == opacity_id || wid == tb_id;
             }
             if (wid == opacity_id || wid == info_id || wid == settings_id
-                    || wid == toast_id) {
+                    || wid == toast_id || wid == devices_id) {
                 return true;
             }
             if (wid != tb_id) {

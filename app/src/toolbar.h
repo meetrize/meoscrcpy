@@ -13,10 +13,13 @@
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 40
-#define SC_TOOLBAR_BTN_COUNT 19
+#define SC_TOOLBAR_BTN_COUNT 20
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 #define SC_TOAST_PATH_MAX 512
+#define SC_TB_DEVICES_MAX 16
+#define SC_TB_DEVICE_SERIAL_MAX 64
+#define SC_TB_DEVICE_MODEL_MAX 64
 
 struct sc_screen;
 
@@ -66,6 +69,7 @@ struct sc_toolbar {
     bool show_opacity_slider;
     bool show_info_panel;
     bool show_settings_panel;
+    bool show_devices_panel;
     bool opacity_dragging;
     bool title_editing;
 
@@ -114,6 +118,19 @@ struct sc_toolbar {
     void *settings_imgui; // opaque sc_settings_imgui*
     SDL_Window *toast_window;
     SDL_Renderer *toast_renderer;
+    SDL_Window *devices_window;
+    SDL_Renderer *devices_renderer;
+
+    // Connected adb devices (for devices popup)
+    struct {
+        char serial[SC_TB_DEVICE_SERIAL_MAX];
+        char model[SC_TB_DEVICE_MODEL_MAX];
+        char state[24];
+        bool current;
+        bool connectable;
+    } devices[SC_TB_DEVICES_MAX];
+    int devices_count;
+    int devices_hover; // row index, -1 if none
 
     // Custom app buttons
     struct sc_custom_buttons custom;
