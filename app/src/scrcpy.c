@@ -856,6 +856,8 @@ aoa_complete:
             .start_fps_counter = options->start_fps_counter,
             .serial = s->server.serial,
             .toolbar = true,
+            .ai_api_enabled = options->ai_api_enabled,
+            .ai_api_port = options->ai_api_port,
         };
 
         if (!sc_screen_init(&s->screen, &screen_params)) {

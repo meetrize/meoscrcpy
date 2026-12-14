@@ -722,6 +722,8 @@ sc_screen_init(struct sc_screen *screen,
         .serial = params->serial,
         .always_on_top = params->always_on_top,
         .enabled = params->toolbar && params->video,
+        .ai_api_enabled = params->ai_api_enabled,
+        .ai_api_port = params->ai_api_port,
     };
     if (!sc_toolbar_init(&screen->toolbar, &tb_params)) {
         goto error_destroy_frame;

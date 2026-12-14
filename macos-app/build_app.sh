@@ -58,6 +58,9 @@ if [[ -f "$ROOT/ai-agent/config.toml" ]]; then
   cp "$ROOT/ai-agent/config.toml" "$AI_DST/config.toml"
 fi
 chmod +x "$AI_DST/open_ui.sh" 2>/dev/null || true
+# WebUI /icons/toolbar — self-contained copy next to the agent
+mkdir -p "$AI_DST/static/toolbar"
+cp -R "$ROOT/app/data/toolbar/." "$AI_DST/static/toolbar/"
 
 # App 图标
 if [[ -f /tmp/AppIcon2.icns ]]; then

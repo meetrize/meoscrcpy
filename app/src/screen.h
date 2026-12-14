@@ -156,6 +156,10 @@ struct sc_screen_params {
 
     const char *serial;
     bool toolbar;
+
+    // AI Control API bind for this window (0 / false = disabled)
+    bool ai_api_enabled;
+    uint16_t ai_api_port;
 };
 
 // initialize screen, create window, renderer and texture (window is hidden)

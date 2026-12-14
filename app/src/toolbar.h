@@ -60,6 +60,10 @@ struct sc_toolbar {
     struct sc_controller *controller;
     char *serial;
 
+    // This window's AI Control API (for binding WebUI to the right phone)
+    bool ai_api_enabled;
+    uint16_t ai_api_port;
+
     bool enabled;
     bool always_on_top;
     bool privacy_mode;
@@ -142,6 +146,8 @@ struct sc_toolbar_params {
     const char *serial;
     bool always_on_top;
     bool enabled;
+    bool ai_api_enabled;
+    uint16_t ai_api_port;
 };
 
 bool

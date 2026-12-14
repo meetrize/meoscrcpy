@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -20,15 +21,27 @@ from .vlm_probe import probe_vlm
 from .webui import serve_webui
 
 
+def _resolve_scrcpy_base_url(cfg: dict) -> str:
+    """Prefer SCRCPY_AI_API_URL so each phone window can retarget the agent."""
+    env = (os.environ.get("SCRCPY_AI_API_URL") or "").strip()
+    if env:
+        return env.rstrip("/")
+    return str(cfg.get("scrcpy", {}).get("base_url") or "http://127.0.0.1:27184").rstrip(
+        "/"
+    )
+
+
 def _backend(cfg: dict, backend_name: str | None):
     name = (backend_name or cfg["agent"]["backend"]).lower()
     serial = (cfg["agent"].get("serial") or "").strip() or None
     if name == "adb":
         return AdbBackend(serial=serial), "image/png"
     api = ScrcpyApi(
-        base_url=cfg["scrcpy"]["base_url"],
+        base_url=_resolve_scrcpy_base_url(cfg),
         token=cfg["scrcpy"].get("token") or "",
     )
+    # Keep config in sync so /api/screen/config reflects the live target.
+    cfg.setdefault("scrcpy", {})["base_url"] = api.base_url
     return api, "image/jpeg"
 
 
@@ -404,6 +417,17 @@ def main(argv: list[str] | None = None) -> int:
                 return None, {}
 
         def get_screen_config():
+            serial_now = (cfg["agent"].get("serial") or "").strip() or None
+            device_name = ""
+            try:
+                st = backend.status()
+                if not serial_now:
+                    serial_now = (st.get("serial") or "").strip() or None
+                device_name = str(
+                    st.get("device_name") or st.get("model") or st.get("name") or ""
+                )
+            except Exception:
+                pass
             return {
                 "ok": True,
                 "direct_base": str(cfg.get("scrcpy", {}).get("base_url") or "").rstrip(
@@ -412,7 +436,36 @@ def main(argv: list[str] | None = None) -> int:
                 "token": str(cfg.get("scrcpy", {}).get("token") or ""),
                 # Browser talks to scrcpy AI API directly when possible (lower latency).
                 "prefer_direct": True,
+                "serial": serial_now or "",
+                "device_name": device_name,
             }
+
+        def set_target(body: dict):
+            nonlocal serial
+            url = str(body.get("base_url") or body.get("api") or "").strip().rstrip("/")
+            if not url:
+                return {"ok": False, "error": "base_url required"}
+            if not url.startswith("http://") and not url.startswith("https://"):
+                return {"ok": False, "error": "base_url must be http(s)"}
+            cfg.setdefault("scrcpy", {})["base_url"] = url
+            if hasattr(backend, "base_url"):
+                backend.base_url = url
+            # Force serial rediscovery from the newly targeted window.
+            cfg.setdefault("agent", {})["serial"] = ""
+            serial = None
+            try:
+                st = backend.status()
+                serial = (st.get("serial") or "").strip() or None
+                if serial:
+                    cfg["agent"]["serial"] = serial
+                session.log(
+                    "info",
+                    f"switched target → {url}"
+                    + (f" ({serial})" if serial else ""),
+                )
+            except Exception as e:
+                session.log("warn", f"target set to {url} but status failed: {e}")
+            return get_screen_config()
 
         def screen_action(action: str, body: dict):
             try:
@@ -479,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
             get_screen_jpeg=get_screen_jpeg,
             get_screen_config=get_screen_config,
             screen_action=screen_action,
+            set_target=set_target,
         )
         # Flush immediately so open_ui.sh can detect readiness.
         print(f"WebUI: http://{host}:{port}", flush=True)

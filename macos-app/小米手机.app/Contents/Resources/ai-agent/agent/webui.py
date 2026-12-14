@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,10 +14,29 @@ from urllib.parse import urlparse
 
 from .session import AgentSession
 
-# scrcpy toolbar PNG icons (repo: app/data/toolbar)
-_TOOLBAR_ICON_DIR = (
-    Path(__file__).resolve().parents[2] / "app" / "data" / "toolbar"
-)
+
+def _resolve_toolbar_icon_dir() -> Path:
+    """Locate toolbar PNGs in repo or packaged .app layouts."""
+    here = Path(__file__).resolve()
+    env = (os.environ.get("SCRCPY_ICON_DIR") or "").strip()
+    candidates: list[Path] = []
+    if env:
+        root = Path(env)
+        candidates.append(root / "toolbar")
+        candidates.append(root)
+    # Dev checkout: <repo>/ai-agent/agent/webui.py → <repo>/app/data/toolbar
+    candidates.append(here.parents[2] / "app" / "data" / "toolbar")
+    # Packaged app: Contents/Resources/ai-agent/agent → Contents/Resources/toolbar
+    candidates.append(here.parents[2] / "toolbar")
+    # Optional self-contained copy next to the agent
+    candidates.append(here.parents[1] / "static" / "toolbar")
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return candidates[0]
+
+
+_TOOLBAR_ICON_DIR = _resolve_toolbar_icon_dir()
 
 _HEALTH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-health")
 _health_lock = threading.Lock()
@@ -843,7 +863,24 @@ async function loadScreenConfig() {
       screenDirectBase = (r.direct_base || '').replace(/\/$/, '');
       screenDirectToken = r.token || '';
       screenPreferDirect = !!r.prefer_direct && !!screenDirectBase;
+      const brand = document.querySelector('.brand h1');
+      if (brand) {
+        const label = r.device_name || r.serial || '';
+        brand.textContent = label ? ('scrcpy AI · ' + label) : 'scrcpy AI';
+      }
     }
+  } catch (_) {}
+}
+async function applyTargetFromQuery() {
+  const params = new URLSearchParams(location.search);
+  const target = (params.get('api') || '').trim();
+  if (!target) return;
+  try {
+    await api('/api/target', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({base_url: target}),
+    });
   } catch (_) {}
 }
 chkBtn.onclick = () => {
@@ -1169,7 +1206,9 @@ async function loadSkills() {
 loadPrompts(); loadProfiles(); loadSkills();
 setInterval(refresh, 800); refresh();
 fitLeftToPhoneHeight();
-loadScreenConfig().then(() => { refreshScreen(); startFrameStream(); });
+applyTargetFromQuery()
+  .then(() => loadScreenConfig())
+  .then(() => { refreshScreen(); startFrameStream(); });
 </script>
 </body>
 </html>
@@ -1194,6 +1233,7 @@ def make_handler(
     get_screen_jpeg: Callable[..., Any] | None = None,
     get_screen_config: Callable[[], dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    set_target: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -1259,6 +1299,13 @@ def make_handler(
             if path == "/api/screen/config":
                 if get_screen_config is None:
                     self._json(200, {"ok": True, "direct_base": "", "prefer_direct": False})
+                    return
+                self._json(200, get_screen_config())
+                return
+            if path == "/api/target":
+                # GET current target (also available via /api/screen/config)
+                if get_screen_config is None:
+                    self._json(200, {"ok": True, "direct_base": ""})
                     return
                 self._json(200, get_screen_config())
                 return
@@ -1367,6 +1414,12 @@ def make_handler(
             if path == "/api/run":
                 task = str(body.get("task") or "").strip()
                 self._json(200, start_task(task))
+                return
+            if path == "/api/target":
+                if set_target is None:
+                    self._json(501, {"ok": False, "error": "target switch unavailable"})
+                    return
+                self._json(200, set_target(body))
                 return
             if path == "/api/pause":
                 session.pause()
@@ -1487,6 +1540,7 @@ def serve_webui(
     get_screen_jpeg: Callable[..., Any] | None = None,
     get_screen_config: Callable[[], dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    set_target: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     handler = make_handler(
         session,
@@ -1506,6 +1560,7 @@ def serve_webui(
         get_screen_jpeg=get_screen_jpeg,
         get_screen_config=get_screen_config,
         screen_action=screen_action,
+        set_target=set_target,
     )
 
     class ReusableServer(ThreadingHTTPServer):

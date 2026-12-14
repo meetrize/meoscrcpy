@@ -1,12 +1,21 @@
 #include "toolbar.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef _WIN32
+# include <winsock2.h>
+#else
+# include <arpa/inet.h>
+# include <netinet/in.h>
+# include <sys/socket.h>
+#endif
 
 #include <SDL3_ttf/SDL_ttf.h>
 #include <libavutil/frame.h>
@@ -996,19 +1005,65 @@ action_ai_assistant(struct sc_toolbar *tb) {
 
     LOGI("Opening AI assistant via %s", script);
 
-    // Keep stderr so open_ui.sh errors appear in the scrcpy terminal.
-    const char *const argv[] = {"/bin/bash", script, NULL};
+    // Bind WebUI to THIS window's AI Control API (multi-device).
+    char api_url[64] = {0};
+    if (tb->ai_api_enabled && tb->ai_api_port) {
+        snprintf(api_url, sizeof(api_url), "http://127.0.0.1:%u",
+                 (unsigned) tb->ai_api_port);
+        LOGI("AI assistant target: %s (serial=%s)", api_url,
+             tb->serial ? tb->serial : "?");
+    } else {
+        LOGW("AI Control API is not enabled on this window; "
+             "WebUI may talk to another device");
+    }
+
+    // Never wait on open_ui.sh here — it may bootstrap a venv / wait for the
+    // WebUI (several seconds). Waiting would freeze the toolbar UI.
+    // Background via a short-lived shell (same pattern as connect_selected_device).
+    char *agent_dir = strdup(script);
+    if (!agent_dir) {
+        free(script);
+        LOG_OOM();
+        return;
+    }
+    char *slash = strrchr(agent_dir, '/');
+    if (slash) {
+        *slash = '\0';
+    }
+
+    char *cmd = NULL;
+    int n;
+    if (api_url[0]) {
+        n = asprintf(&cmd,
+                     "mkdir -p \"%s/runs\" && "
+                     "SCRCPY_AI_API_URL=\"%s\" "
+                     "/bin/bash \"%s\" >>\"%s/runs/open_ui-launch.log\" 2>&1 &",
+                     agent_dir, api_url, script, agent_dir);
+    } else {
+        n = asprintf(&cmd,
+                     "mkdir -p \"%s/runs\" && "
+                     "/bin/bash \"%s\" >>\"%s/runs/open_ui-launch.log\" 2>&1 &",
+                     agent_dir, script, agent_dir);
+    }
+    free(script);
+    free(agent_dir);
+    if (n < 0 || !cmd) {
+        LOG_OOM();
+        return;
+    }
+
+    const char *const argv[] = {"/bin/sh", "-c", cmd, NULL};
     sc_pid pid;
     enum sc_process_result r =
-        sc_process_execute(argv, &pid, SC_PROCESS_NO_STDOUT);
-    free(script);
+        sc_process_execute(argv, &pid,
+                           SC_PROCESS_NO_STDOUT | SC_PROCESS_NO_STDERR);
+    free(cmd);
     if (r != SC_PROCESS_SUCCESS) {
         LOGE("Could not start AI assistant (open_ui.sh). "
              "Set SCRCPY_AI_AGENT_DIR or run: cd ai-agent && ./open_ui.sh");
         return;
     }
-
-    // Detach: open_ui.sh backgrounds the WebUI then opens the browser.
+    // Only waits for /bin/sh (exits immediately after backgrounding).
     sc_process_close(pid);
     (void) tb;
 }
@@ -1651,6 +1706,31 @@ refresh_devices_list(struct sc_toolbar *tb) {
     sc_adb_devices_destroy(&vec);
 }
 
+static uint16_t
+find_free_ai_api_port(void) {
+    // Prefer ports above the primary default (27184).
+    for (uint16_t port = 27185; port < 27300; ++port) {
+        int fd = (int) socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            break;
+        }
+        int on = 1;
+        (void) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const void *) &on,
+                          sizeof(on));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int rc = bind(fd, (struct sockaddr *) &addr, sizeof(addr));
+        close(fd);
+        if (rc == 0) {
+            return port;
+        }
+    }
+    return 27185;
+}
+
 static void
 connect_selected_device(struct sc_toolbar *tb, int index) {
     if (index < 0 || index >= tb->devices_count) {
@@ -1690,21 +1770,25 @@ connect_selected_device(struct sc_toolbar *tb, int index) {
         }
     }
 
+    // Each window gets its own AI Control API port so WebUI can bind to it.
+    uint16_t ai_port = find_free_ai_api_port();
+
     // Launch in the background via a short-lived shell so this window never
     // waits on the new long-lived scrcpy (sc_process_close = waitpid).
-    // Also omit --ai-api to avoid clashing with this window's AI port.
     char *cmd = NULL;
     int n = asprintf(&cmd,
                      "\"%s\" -s \"%s\" --window-title=\"%s\" --stay-awake "
+                     "--ai-api=127.0.0.1:%u "
                      ">/dev/null 2>&1 &",
-                     exe, serial, title);
+                     exe, serial, title, (unsigned) ai_port);
     free(exe);
     if (n < 0 || !cmd) {
         LOG_OOM();
         return;
     }
 
-    LOGI("Connecting to device %s via new scrcpy instance", serial);
+    LOGI("Connecting to device %s via new scrcpy instance (ai-api=:%u)",
+         serial, (unsigned) ai_port);
     const char *const argv[] = {"/bin/sh", "-c", cmd, NULL};
     sc_pid pid;
     enum sc_process_result r =
@@ -2430,6 +2514,8 @@ sc_toolbar_init(struct sc_toolbar *tb, const struct sc_toolbar_params *params) {
     tb->controller = params->controller;
     tb->enabled = params->enabled;
     tb->always_on_top = params->always_on_top;
+    tb->ai_api_enabled = params->ai_api_enabled;
+    tb->ai_api_port = params->ai_api_port;
     tb->opacity = 1.0f;
     tb->hover_index = -1;
     tb->pressed_index = -1;
