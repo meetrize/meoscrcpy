@@ -27,6 +27,8 @@ static const char *const PHONE_ICON_FILES[] = {
     "phone_icons/phonelink.png",
 };
 
+enum { SC_SETTINGS_ICON_PX = 40 };
+
 struct sc_settings_imgui {
     sc_imgui_host *host;
     SDL_Texture *icon_tex[SC_PHONE_ICON_COUNT];
@@ -65,8 +67,7 @@ sc_settings_imgui_open(struct sc_toolbar *tb) {
     }
     if (tb->settings_imgui) {
         SDL_Window *w =
-            sc_imgui_host_window((sc_imgui_host *) ((sc_settings_imgui *)
-                                                    tb->settings_imgui)->host);
+            sc_imgui_host_window(((sc_settings_imgui *) tb->settings_imgui)->host);
         if (w) {
             SDL_RaiseWindow(w);
         }
@@ -74,12 +75,12 @@ sc_settings_imgui_open(struct sc_toolbar *tb) {
     }
 
     int x = 100, y = 100;
-    sc_toolbar_popup_initial_position(tb, 420, 460, &x, &y);
+    sc_toolbar_popup_initial_position(tb, 420, 360, &x, &y);
 
     SDL_Window *parent =
         (tb->screen && tb->screen->window) ? tb->screen->window : nullptr;
     sc_imgui_host *host =
-        sc_imgui_host_create("设置", 420, 460, parent, tb->always_on_top, x, y);
+        sc_imgui_host_create("设置", 420, 360, parent, tb->always_on_top, x, y);
     if (!host) {
         return false;
     }
@@ -126,6 +127,18 @@ sc_settings_imgui_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         sc_settings_imgui_close(tb);
         return true;
     }
+    if (handled
+            && event->type == SDL_EVENT_KEY_DOWN
+            && event->key.key == SDLK_ESCAPE
+            && !event->key.repeat) {
+        sc_settings_imgui_close(tb);
+        return true;
+    }
+    // Immediate redraw so InputText focus / caret respond without waiting
+    // for the next video-frame toolbar tick.
+    if (handled) {
+        sc_settings_imgui_render(tb);
+    }
     return handled;
 }
 
@@ -151,11 +164,11 @@ sc_settings_imgui_render(struct sc_toolbar *tb) {
     ImGui::Begin("settings_root", nullptr, flags);
 
     ImGui::TextUnformatted("窗口标题");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##title", s->title_buf, sizeof(s->title_buf));
-    if (ImGui::IsItemDeactivatedAfterEdit()
-            || (ImGui::IsItemFocused()
-                && ImGui::IsKeyPressed(ImGuiKey_Enter))) {
+    ImGui::SetNextItemWidth(-1.0f);
+    bool title_submit = ImGui::InputText(
+        "##title", s->title_buf, sizeof(s->title_buf),
+        ImGuiInputTextFlags_EnterReturnsTrue);
+    if (title_submit || ImGui::IsItemDeactivatedAfterEdit()) {
         sc_toolbar_apply_window_title(tb, s->title_buf);
     }
     if (ImGui::Button("应用标题", ImVec2(120, 0))) {
@@ -165,7 +178,13 @@ sc_settings_imgui_render(struct sc_toolbar *tb) {
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
-    ImGui::TextUnformatted("窗口图标（不同类型手机）");
+    ImGui::TextUnformatted("窗口图标");
+    ImGui::TextDisabled("点击选择，悬停查看名称");
+
+    const ImGuiStyle &style = ImGui::GetStyle();
+    const float icon_sz = (float) SC_SETTINGS_ICON_PX;
+    // ImageButton adds FramePadding on each side.
+    const float btn_sz = icon_sz + style.FramePadding.x * 2.0f;
 
     for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
         ImGui::PushID(i);
@@ -173,26 +192,47 @@ sc_settings_imgui_render(struct sc_toolbar *tb) {
         if (selected) {
             ImGui::PushStyleColor(ImGuiCol_Button,
                                  ImVec4(0.75f, 0.85f, 1.0f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                 ImVec4(0.65f, 0.78f, 1.0f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                                 ImVec4(0.55f, 0.70f, 0.95f, 1.0f));
         }
+
         ImTextureID tex = s->icon_tex[i]
                               ? (ImTextureID)(intptr_t) s->icon_tex[i]
                               : (ImTextureID)0;
+        bool clicked = false;
         if (tex) {
-            if (ImGui::ImageButton("##icon", tex, ImVec2(36, 36))) {
-                sc_toolbar_apply_phone_icon(tb, i);
-            }
-        } else if (ImGui::Button("?", ImVec2(48, 48))) {
+            clicked = ImGui::ImageButton("##icon", tex, ImVec2(icon_sz, icon_sz));
+        } else {
+            clicked = ImGui::Button("?", ImVec2(btn_sz, btn_sz));
+        }
+        if (clicked) {
             sc_toolbar_apply_phone_icon(tb, i);
         }
+
         if (selected) {
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(3);
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s", PHONE_ICON_LABELS[i]);
         }
-        ImGui::SameLine();
-        ImGui::TextUnformatted(PHONE_ICON_LABELS[i]);
+
+        // Wrap when the next icon would cross the window's right padding.
+        float window_x2 = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x
+                          - style.WindowPadding.x;
+        float next_x2 =
+            ImGui::GetItemRectMax().x + style.ItemSpacing.x + btn_sz;
+        if (i + 1 < SC_PHONE_ICON_COUNT && next_x2 < window_x2) {
+            ImGui::SameLine();
+        }
         ImGui::PopID();
+    }
+
+    if (tb->selected_phone_icon >= 0
+            && tb->selected_phone_icon < SC_PHONE_ICON_COUNT) {
+        ImGui::Spacing();
+        ImGui::Text("当前: %s", PHONE_ICON_LABELS[tb->selected_phone_icon]);
     }
 
     ImGui::Spacing();

@@ -71,7 +71,6 @@ struct sc_toolbar {
     bool show_settings_panel;
     bool show_devices_panel;
     bool opacity_dragging;
-    bool title_editing;
 
     // Screenshot toast: auto-hides in 2s unless pinned by clicking the toast
     bool show_toast;
@@ -96,7 +95,6 @@ struct sc_toolbar {
     struct sc_device_info info;
 
     char custom_title[SC_TITLE_MAX];
-    char title_draft[SC_TITLE_MAX];
 
     void *font; // TTF_Font*
     bool font_owned;
@@ -106,7 +104,6 @@ struct sc_toolbar {
     SDL_Renderer *renderer;
     SDL_Texture *icons[SC_TOOLBAR_BTN_COUNT];
     SDL_Texture *icon_privacy_off; // eye-with-slash when privacy mode is on
-    SDL_Texture *phone_icon_tex[SC_PHONE_ICON_COUNT];
 
     // Optional popups (owned)
     SDL_Window *opacity_window;

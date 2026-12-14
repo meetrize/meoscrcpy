@@ -74,7 +74,8 @@ sc_macos_post_meolaunch(NSDictionary *info) {
 }
 
 static void
-sc_macos_notify_meolaunch_icon(const char *png_path, const char *title) {
+sc_macos_notify_meolaunch_icon(const char *png_path, const char *title,
+                               SDL_Window *window) {
     NSMutableDictionary *info = sc_macos_meolaunch_userinfo();
     if (png_path) {
         info[@"pngPath"] = [NSString stringWithUTF8String:png_path];
@@ -82,11 +83,19 @@ sc_macos_notify_meolaunch_icon(const char *png_path, const char *title) {
     if (title && title[0]) {
         info[@"title"] = [NSString stringWithUTF8String:title];
     }
+    if (window) {
+        SDL_PropertiesID props = SDL_GetWindowProperties(window);
+        NSWindow *nsw = (__bridge NSWindow *) SDL_GetPointerProperty(
+            props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+        if (nsw) {
+            info[@"windowID"] = @((unsigned) nsw.windowNumber);
+        }
+    }
     sc_macos_post_meolaunch(info);
 }
 
 void
-sc_macos_notify_window_title(const char *title) {
+sc_macos_notify_window_title(SDL_Window *window, const char *title) {
     if (!title || !title[0]) {
         return;
     }
@@ -94,6 +103,15 @@ sc_macos_notify_window_title(const char *title) {
     info[@"title"] = [NSString stringWithUTF8String:title];
 
     void (^post)(void) = ^{
+        if (window) {
+            SDL_PropertiesID props = SDL_GetWindowProperties(window);
+            NSWindow *nsw = (__bridge NSWindow *) SDL_GetPointerProperty(
+                props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+            if (nsw) {
+                // CGWindowID matches MeoLaunch chip.windowID for per-window titles.
+                info[@"windowID"] = @((unsigned) nsw.windowNumber);
+            }
+        }
         sc_macos_post_meolaunch(info);
     };
     if ([NSThread isMainThread]) {
@@ -222,7 +240,7 @@ sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window) {
 
     void (^apply)(void) = ^{
         sc_macos_apply_dock_image(image, window);
-        sc_macos_notify_meolaunch_icon(png_path, title);
+        sc_macos_notify_meolaunch_icon(png_path, title, window);
     };
 
     if ([NSThread isMainThread]) {

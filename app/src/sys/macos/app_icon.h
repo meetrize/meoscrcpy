@@ -13,8 +13,9 @@ bool
 sc_macos_set_app_icon_from_surface(SDL_Surface *surface, SDL_Window *window);
 
 // Notify MeoLaunch of the current window title for taskbar chips.
+// Pass the SDL window so MeoLaunch can scope the title to that window/process.
 void
-sc_macos_notify_window_title(const char *title);
+sc_macos_notify_window_title(SDL_Window *window, const char *title);
 
 // Outer NSWindow frame in SDL top-left screen coordinates (includes title bar).
 bool

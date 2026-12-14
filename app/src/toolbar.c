@@ -115,8 +115,6 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 #define SC_TB_OPACITY_H 28
 #define SC_TB_INFO_W 300
 #define SC_TB_INFO_H 340
-#define SC_TB_SETTINGS_W 360
-#define SC_TB_SETTINGS_H 420
 #define SC_TB_DEVICES_W 320
 #define SC_TB_DEVICES_ROW_H 48
 #define SC_TB_DEVICES_PAD 12
@@ -408,10 +406,7 @@ static void start_custom_button(struct sc_toolbar *tb, int custom_index);
 static void inject_touch_at(struct sc_toolbar *tb, float x_norm, float y_norm,
                             bool down);
 static void macro_playback_tick(struct sc_toolbar *tb, uint32_t now);
-static SDL_FRect settings_title_field_rect(void);
 static void render_settings_popup(struct sc_toolbar *tb);
-static void start_title_editing(struct sc_toolbar *tb);
-static void stop_title_editing(struct sc_toolbar *tb);
 
 static void
 inject_keycode(struct sc_toolbar *tb, enum android_keycode keycode) {
@@ -1098,13 +1093,8 @@ sc_toolbar_apply_window_title(struct sc_toolbar *tb, const char *title) {
     SDL_SetWindowTitle(tb->screen->window, tb->custom_title);
     LOGI("Window title set to: %s", tb->custom_title);
 #ifdef __APPLE__
-    sc_macos_notify_window_title(tb->custom_title);
+    sc_macos_notify_window_title(tb->screen->window, tb->custom_title);
 #endif
-}
-
-static void
-apply_window_title(struct sc_toolbar *tb, const char *title) {
-    sc_toolbar_apply_window_title(tb, title);
 }
 
 // Scale a full-color icon (e.g. default.png) to the Dock size.
@@ -1853,7 +1843,6 @@ render_devices_popup(struct sc_toolbar *tb) {
 
 static void
 close_settings_popup(struct sc_toolbar *tb) {
-    stop_title_editing(tb);
     sc_settings_imgui_close(tb);
 }
 
@@ -2184,32 +2173,6 @@ open_info_popup(struct sc_toolbar *tb) {
 }
 
 static void
-start_title_editing(struct sc_toolbar *tb) {
-    if (!tb->settings_window) {
-        return;
-    }
-    tb->title_editing = true;
-    SDL_FRect field = settings_title_field_rect();
-    field.w = SC_TB_SETTINGS_W - 32;
-    SDL_Rect area = {
-        (int) field.x,
-        (int) field.y,
-        (int) field.w,
-        (int) field.h,
-    };
-    SDL_SetTextInputArea(tb->settings_window, &area, 0);
-    SDL_StartTextInput(tb->settings_window);
-}
-
-static void
-stop_title_editing(struct sc_toolbar *tb) {
-    if (tb->settings_window && tb->title_editing) {
-        SDL_StopTextInput(tb->settings_window);
-    }
-    tb->title_editing = false;
-}
-
-static void
 open_settings_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
@@ -2342,27 +2305,6 @@ render_info_popup(struct sc_toolbar *tb) {
 #undef SC_TB_INFO_LINE
 
     SDL_RenderPresent(r);
-}
-
-static SDL_FRect
-settings_title_field_rect(void) {
-    return (SDL_FRect){16, 40, SC_TB_SETTINGS_W - 32, 32};
-}
-
-static SDL_FRect
-settings_icon_rect(int index) {
-    const float start_y = 120;
-    const float size = 48;
-    const float gap = 12;
-    const int cols = 4;
-    int row = index / cols;
-    int col = index % cols;
-    return (SDL_FRect){
-        16 + col * (size + gap),
-        start_y + row * (size + gap + 18),
-        size,
-        size,
-    };
 }
 
 static void
@@ -2651,12 +2593,6 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
         if (tb->custom_icons[i]) {
             SDL_DestroyTexture(tb->custom_icons[i]);
             tb->custom_icons[i] = NULL;
-        }
-    }
-    for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
-        if (tb->phone_icon_tex[i]) {
-            SDL_DestroyTexture(tb->phone_icon_tex[i]);
-            tb->phone_icon_tex[i] = NULL;
         }
     }
 
@@ -3007,55 +2943,6 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
     }
 
     switch (event->type) {
-        case SDL_EVENT_TEXT_INPUT: {
-            if (!tb->settings_window
-                    || event->text.windowID != settings_id
-                    || !tb->title_editing) {
-                break;
-            }
-            size_t cur = strlen(tb->title_draft);
-            size_t add = strlen(event->text.text);
-            if (cur + add < sizeof(tb->title_draft)) {
-                memcpy(tb->title_draft + cur, event->text.text, add + 1);
-            }
-            render_settings_popup(tb);
-            return true;
-        }
-        case SDL_EVENT_KEY_DOWN: {
-            if (!tb->settings_window
-                    || event->key.windowID != settings_id) {
-                break;
-            }
-            if (event->key.key == SDLK_BACKSPACE && tb->title_editing) {
-                size_t cur = strlen(tb->title_draft);
-                if (cur > 0) {
-                    // remove one UTF-8 trailing byte sequence simply
-                    tb->title_draft[cur - 1] = '\0';
-                    // strip continuation bytes
-                    while (cur > 1
-                            && ((unsigned char) tb->title_draft[cur - 2]
-                                & 0xC0) == 0x80) {
-                        tb->title_draft[--cur - 1] = '\0';
-                    }
-                }
-                render_settings_popup(tb);
-                return true;
-            }
-            if (event->key.key == SDLK_RETURN
-                    || event->key.key == SDLK_KP_ENTER) {
-                if (tb->title_draft[0]) {
-                    apply_window_title(tb, tb->title_draft);
-                }
-                render_settings_popup(tb);
-                return true;
-            }
-            if (event->key.key == SDLK_ESCAPE) {
-                close_settings_popup(tb);
-                sc_toolbar_render(tb);
-                return true;
-            }
-            break;
-        }
         case SDL_EVENT_MOUSE_MOTION: {
             SDL_WindowID wid = event->motion.windowID;
             if (wid == opacity_id && tb->opacity_dragging) {
@@ -3174,30 +3061,7 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 return true;
             }
             if (wid == settings_id) {
-                float x = event->button.x;
-                float y = event->button.y;
-                SDL_FRect field = settings_title_field_rect();
-                field.w = SC_TB_SETTINGS_W - 32;
-                if (x >= field.x && x < field.x + field.w
-                        && y >= field.y && y < field.y + field.h) {
-                    start_title_editing(tb);
-                    render_settings_popup(tb);
-                    return true;
-                }
-                // Click outside the field ends editing
-                if (tb->title_editing) {
-                    stop_title_editing(tb);
-                }
-                for (int i = 0; i < SC_PHONE_ICON_COUNT; ++i) {
-                    SDL_FRect ir = settings_icon_rect(i);
-                    if (x >= ir.x && x < ir.x + ir.w
-                            && y >= ir.y && y < ir.y + ir.h) {
-                        apply_phone_icon(tb, i);
-                        render_settings_popup(tb);
-                        return true;
-                    }
-                }
-                render_settings_popup(tb);
+                // Settings UI is fully handled by ImGui above.
                 return true;
             }
             if (wid != tb_id) {
