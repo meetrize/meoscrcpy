@@ -26,7 +26,9 @@ struct sc_ai_control_api {
     sc_socket server_socket;
     sc_thread thread;
     sc_mutex mutex;
+    sc_cond clients_done;
     bool stopped;
+    unsigned client_threads; // in-flight per-connection workers
     uint64_t write_seq;
 };
 

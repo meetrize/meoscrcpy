@@ -289,19 +289,47 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
-        def start_task(task: str):
-            task = (task or "").strip()
+        def _api_for_url(base_url: str | None):
+            """Return a ScrcpyApi bound to base_url, or the shared backend."""
+            url = (base_url or "").strip().rstrip("/")
+            if not url or not hasattr(backend, "base_url"):
+                return backend
+            if getattr(backend, "base_url", "").rstrip("/") == url:
+                return backend
+            return ScrcpyApi(
+                base_url=url,
+                token=str(cfg.get("scrcpy", {}).get("token") or ""),
+            )
+
+        def start_task(body: dict):
+            task = str((body or {}).get("task") or "").strip()
             if not task:
                 return {"ok": False, "error": "empty task"}
-            task_serial = serial or _serial(cfg, backend)
+            # Per-tab device: prefer explicit base_url from the WebUI page.
+            req_url = str((body or {}).get("base_url") or "").strip().rstrip("/")
+            task_backend = _api_for_url(req_url or None)
+            task_serial = None
+            try:
+                st = task_backend.status()
+                task_serial = (st.get("serial") or "").strip() or None
+            except Exception:
+                task_serial = serial or _serial(cfg, backend)
             # Always use currently selected profile.
             ui_store.apply_active_profile(cfg)
+            session.log(
+                "info",
+                "start task on "
+                + (req_url or getattr(task_backend, "base_url", "?") or "?")
+                + (f" serial={task_serial}" if task_serial else ""),
+            )
 
             def target():
                 ok = run_task(
-                    backend,
+                    task_backend,
                     task,
-                    **_run_kwargs(cfg, backend, mime, task_serial, None, session),
+                    **_run_kwargs(
+                        cfg, task_backend, mime, task_serial, None, session
+                    ),
                 )
                 session.set_result(ok)
                 session.log("info", "finished ok" if ok else "finished with failure")
@@ -309,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
             started = session.start_thread(target, task)
             if not started:
                 return {"ok": False, "error": "already running"}
-            return {"ok": True}
+            return {"ok": True, "base_url": req_url or None, "serial": task_serial}
 
         def get_vlm():
             ui_store.apply_active_profile(cfg)
@@ -416,23 +444,27 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 return None, {}
 
-        def get_screen_config():
-            serial_now = (cfg["agent"].get("serial") or "").strip() or None
+        def get_screen_config(base_url: str | None = None):
+            api = _api_for_url(base_url)
+            serial_now = None
             device_name = ""
             try:
-                st = backend.status()
-                if not serial_now:
-                    serial_now = (st.get("serial") or "").strip() or None
+                st = api.status()
+                serial_now = (st.get("serial") or "").strip() or None
                 device_name = str(
                     st.get("device_name") or st.get("model") or st.get("name") or ""
                 )
             except Exception:
-                pass
+                if not base_url:
+                    serial_now = (cfg["agent"].get("serial") or "").strip() or None
+            direct = (
+                (base_url or "").strip().rstrip("/")
+                or str(getattr(api, "base_url", "") or "").rstrip("/")
+                or str(cfg.get("scrcpy", {}).get("base_url") or "").rstrip("/")
+            )
             return {
                 "ok": True,
-                "direct_base": str(cfg.get("scrcpy", {}).get("base_url") or "").rstrip(
-                    "/"
-                ),
+                "direct_base": direct,
                 "token": str(cfg.get("scrcpy", {}).get("token") or ""),
                 # Browser talks to scrcpy AI API directly when possible (lower latency).
                 "prefer_direct": True,
@@ -468,14 +500,15 @@ def main(argv: list[str] | None = None) -> int:
             return get_screen_config()
 
         def screen_action(action: str, body: dict):
+            api = _api_for_url(str((body or {}).get("base_url") or "") or None)
             try:
                 if action == "tap":
                     x, y = int(body.get("x")), int(body.get("y"))
-                    return {"ok": True, **backend.tap(x, y)}
+                    return {"ok": True, **api.tap(x, y)}
                 if action == "swipe":
                     return {
                         "ok": True,
-                        **backend.swipe(
+                        **api.swipe(
                             int(body.get("x1")),
                             int(body.get("y1")),
                             int(body.get("x2")),
@@ -486,27 +519,27 @@ def main(argv: list[str] | None = None) -> int:
                 if action == "touch":
                     return {
                         "ok": True,
-                        **backend.touch(
+                        **api.touch(
                             str(body.get("action") or ""),
                             int(body.get("x")),
                             int(body.get("y")),
                         ),
                     }
                 if action == "back":
-                    return {"ok": True, **backend.back()}
+                    return {"ok": True, **api.back()}
                 if action == "home":
-                    return {"ok": True, **backend.home()}
+                    return {"ok": True, **api.home()}
                 if action == "key":
                     return {
                         "ok": True,
-                        **backend.key(body.get("keycode") or ""),
+                        **api.key(body.get("keycode") or ""),
                     }
                 if action == "rotate":
-                    return {"ok": True, **backend.rotate()}
+                    return {"ok": True, **api.rotate()}
                 if action == "notification":
                     return {
                         "ok": True,
-                        **backend.notification(str(body.get("action") or "expand")),
+                        **api.notification(str(body.get("action") or "expand")),
                     }
                 return {"ok": False, "error": f"unknown action {action}"}
             except Exception as e:

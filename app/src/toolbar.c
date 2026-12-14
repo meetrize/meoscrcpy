@@ -1708,15 +1708,13 @@ refresh_devices_list(struct sc_toolbar *tb) {
 
 static uint16_t
 find_free_ai_api_port(void) {
-    // Prefer ports above the primary default (27184).
-    for (uint16_t port = 27185; port < 27300; ++port) {
+    // Stay clear of scrcpy adb tunnel ports (27183-27199) and the primary
+    // AI default (27184). Probe without SO_REUSEADDR so "free" means free.
+    for (uint16_t port = 28000; port < 28200; ++port) {
         int fd = (int) socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
             break;
         }
-        int on = 1;
-        (void) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const void *) &on,
-                          sizeof(on));
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
@@ -1728,7 +1726,7 @@ find_free_ai_api_port(void) {
             return port;
         }
     }
-    return 27185;
+    return 28000;
 }
 
 static void
@@ -1773,14 +1771,52 @@ connect_selected_device(struct sc_toolbar *tb, int index) {
     // Each window gets its own AI Control API port so WebUI can bind to it.
     uint16_t ai_port = find_free_ai_api_port();
 
+    // Prefer bundled server next to this executable when packaged.
+    char *server_env = sc_get_env("SCRCPY_SERVER_PATH");
+    char server_export[1024] = {0};
+    if (server_env && server_env[0]) {
+        snprintf(server_export, sizeof(server_export),
+                 "SCRCPY_SERVER_PATH=\"%s\" ", server_env);
+    }
+    free(server_env);
+
+    char *icon_env = sc_get_env("SCRCPY_ICON_DIR");
+    char icon_export[1024] = {0};
+    if (icon_env && icon_env[0]) {
+        snprintf(icon_export, sizeof(icon_export),
+                 "SCRCPY_ICON_DIR=\"%s\" ", icon_env);
+    }
+    free(icon_env);
+
+    char *agent_env = sc_get_env("SCRCPY_AI_AGENT_DIR");
+    char agent_export[1024] = {0};
+    if (agent_env && agent_env[0]) {
+        snprintf(agent_export, sizeof(agent_export),
+                 "SCRCPY_AI_AGENT_DIR=\"%s\" ", agent_env);
+    }
+    free(agent_env);
+
+    // Sanitize serial for log filename (wireless ids contain ':').
+    char log_tag[96];
+    snprintf(log_tag, sizeof(log_tag), "%s", serial);
+    for (char *p = log_tag; *p; ++p) {
+        if (*p == '/' || *p == ':' || *p == ' ') {
+            *p = '_';
+        }
+    }
+
     // Launch in the background via a short-lived shell so this window never
     // waits on the new long-lived scrcpy (sc_process_close = waitpid).
+    // Keep a log — silently discarding stderr hid previous second-window crashes.
     char *cmd = NULL;
     int n = asprintf(&cmd,
+                     "mkdir -p \"$HOME/Library/Logs\" && "
+                     "%s%s%s"
                      "\"%s\" -s \"%s\" --window-title=\"%s\" --stay-awake "
                      "--ai-api=127.0.0.1:%u "
-                     ">/dev/null 2>&1 &",
-                     exe, serial, title, (unsigned) ai_port);
+                     ">>\"$HOME/Library/Logs/scrcpy-%s.log\" 2>&1 &",
+                     server_export, icon_export, agent_export,
+                     exe, serial, title, (unsigned) ai_port, log_tag);
     free(exe);
     if (n < 0 || !cmd) {
         LOG_OOM();

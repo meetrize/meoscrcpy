@@ -529,7 +529,13 @@ let lastLogTs = 0, confirmId = null, profiles = [], prompts = [], editingProfile
 let wasRunning = false, currentTask = '', runSteps = [];
 let screenControlOn = true, screenBusy = false, drag = null;
 let screenDirectBase = '', screenDirectToken = '', screenPreferDirect = true;
+// Sticky per-tab scrcpy AI API — never follow the last global /api/target switch.
+let pageApiBase = '';
 let frameSeq = 0, frameStreamOn = false, frameStreamGen = 0;
+
+function currentApiBase() {
+  return (pageApiBase || screenDirectBase || '').replace(/\/$/, '');
+}
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -641,8 +647,13 @@ async function runTask(task) {
   currentTask = task;
   document.getElementById('task').value = '';
   appendChat('user', escapeHtml(task));
-  appendChat('system', '正在执行…');
-  const r = await api('/api/run', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({task})});
+  const target = currentApiBase();
+  appendChat('system', '正在执行…' + (target ? ('\n目标：' + target) : ''));
+  const r = await api('/api/run', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({task, base_url: target || undefined}),
+  });
   if (!r.ok) {
     appendChat('assistant', '无法启动：' + escapeHtml(r.error || '未知错误'), 'result-fail');
   }
@@ -858,28 +869,47 @@ function stopFrameStream() {
 }
 async function loadScreenConfig() {
   try {
-    const r = await api('/api/screen/config');
+    const q = pageApiBase ? ('?api=' + encodeURIComponent(pageApiBase)) : '';
+    const r = await api('/api/screen/config' + q);
     if (r && r.ok) {
-      screenDirectBase = (r.direct_base || '').replace(/\/$/, '');
+      // Never let a global retarget steal this tab's device.
+      if (!pageApiBase && r.direct_base) {
+        pageApiBase = String(r.direct_base).replace(/\/$/, '');
+      }
+      screenDirectBase = pageApiBase || String(r.direct_base || '').replace(/\/$/, '');
       screenDirectToken = r.token || '';
       screenPreferDirect = !!r.prefer_direct && !!screenDirectBase;
       const brand = document.querySelector('.brand h1');
       if (brand) {
         const label = r.device_name || r.serial || '';
         brand.textContent = label ? ('scrcpy AI · ' + label) : 'scrcpy AI';
+        if (screenDirectBase) brand.title = screenDirectBase;
       }
     }
   } catch (_) {}
 }
 async function applyTargetFromQuery() {
   const params = new URLSearchParams(location.search);
-  const target = (params.get('api') || '').trim();
-  if (!target) return;
+  const target = (params.get('api') || '').trim().replace(/\/$/, '');
+  if (target) {
+    pageApiBase = target;
+    try { sessionStorage.setItem('scrcpy_ai_api', target); } catch (_) {}
+  } else {
+    try {
+      pageApiBase = (sessionStorage.getItem('scrcpy_ai_api') || '').replace(/\/$/, '');
+    } catch (_) {
+      pageApiBase = '';
+    }
+  }
+  if (!pageApiBase) return;
+  screenDirectBase = pageApiBase;
+  screenPreferDirect = true;
+  // Best-effort global retarget for proxy fallbacks; this tab still pins pageApiBase.
   try {
     await api('/api/target', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({base_url: target}),
+      body: JSON.stringify({base_url: pageApiBase}),
     });
   } catch (_) {}
 }
@@ -904,12 +934,18 @@ function blockBrowserSelect(ev) {
 document.getElementById('screenCol').addEventListener('selectstart', blockBrowserSelect);
 
 async function sendTouch(action, x, y) {
-  const body = JSON.stringify({action, x, y});
+  const base = currentApiBase();
+  const payload = {action, x, y, base_url: base || undefined};
+  const body = JSON.stringify(payload);
   try {
-    if (screenPreferDirect && screenDirectBase) {
+    if (screenPreferDirect && base) {
       const headers = {'Content-Type':'application/json; charset=utf-8'};
       if (screenDirectToken) headers['Authorization'] = 'Bearer '+screenDirectToken;
-      const r = await fetch(`${screenDirectBase}/v1/input/touch`, {method:'POST', headers, body});
+      const r = await fetch(`${base}/v1/input/touch`, {
+        method:'POST',
+        headers,
+        body: JSON.stringify({action, x, y}),
+      });
       if (!r.ok) throw new Error('touch '+r.status);
       return await r.json();
     }
@@ -919,7 +955,7 @@ async function sendTouch(action, x, y) {
       body,
     });
   } catch (e) {
-    if (screenPreferDirect && screenDirectBase) {
+    if (screenPreferDirect && base) {
       screenPreferDirect = false;
       try {
         return await api('/api/screen/touch', {
@@ -1007,12 +1043,14 @@ screenImg.addEventListener('pointercancel', () => {
   }
 });
 async function screenBack() {
-  const r = await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const body = JSON.stringify({base_url: currentApiBase() || undefined});
+  const r = await api('/api/screen/back',{method:'POST',headers:{'Content-Type':'application/json'},body});
   toast(r.ok ? '已返回' : ('返回失败：'+(r.error||'')));
   setTimeout(refreshScreen,120);
 }
 async function screenAction(path, body={}) {
-  const r = await api('/api/screen/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const payload = Object.assign({}, body, {base_url: currentApiBase() || undefined});
+  const r = await api('/api/screen/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   if (!r.ok) toast('失败：'+(r.error||path));
   setTimeout(refreshScreen, 120);
   return r;
@@ -1217,7 +1255,7 @@ applyTargetFromQuery()
 
 def make_handler(
     session: AgentSession,
-    start_task: Callable[[str], dict[str, Any]],
+    start_task: Callable[[dict[str, Any]], dict[str, Any]],
     health_fn: Callable[[], dict[str, Any]],
     get_vlm: Callable[[], dict[str, Any]] | None = None,
     set_vlm: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1231,7 +1269,7 @@ def make_handler(
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
     list_skills: Callable[[], dict[str, Any]] | None = None,
     get_screen_jpeg: Callable[..., Any] | None = None,
-    get_screen_config: Callable[[], dict[str, Any]] | None = None,
+    get_screen_config: Callable[..., dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     set_target: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ):
@@ -1300,14 +1338,29 @@ def make_handler(
                 if get_screen_config is None:
                     self._json(200, {"ok": True, "direct_base": "", "prefer_direct": False})
                     return
-                self._json(200, get_screen_config())
+                qs = urlparse(self.path).query
+                params: dict[str, str] = {}
+                for part in qs.split("&"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        params[k] = v
+                from urllib.parse import unquote
+
+                api_url = unquote(params.get("api") or "").strip() or None
+                try:
+                    self._json(200, get_screen_config(api_url))
+                except TypeError:
+                    self._json(200, get_screen_config())
                 return
             if path == "/api/target":
                 # GET current target (also available via /api/screen/config)
                 if get_screen_config is None:
                     self._json(200, {"ok": True, "direct_base": ""})
                     return
-                self._json(200, get_screen_config())
+                try:
+                    self._json(200, get_screen_config(None))
+                except TypeError:
+                    self._json(200, get_screen_config())
                 return
             if path == "/api/screen.jpg":
                 if get_screen_jpeg is None:
@@ -1412,8 +1465,7 @@ def make_handler(
             path = urlparse(self.path).path
             body = self._read_json()
             if path == "/api/run":
-                task = str(body.get("task") or "").strip()
-                self._json(200, start_task(task))
+                self._json(200, start_task(body if isinstance(body, dict) else {}))
                 return
             if path == "/api/target":
                 if set_target is None:
@@ -1524,7 +1576,7 @@ def serve_webui(
     host: str,
     port: int,
     session: AgentSession,
-    start_task: Callable[[str], dict[str, Any]],
+    start_task: Callable[[dict[str, Any]], dict[str, Any]],
     health_fn: Callable[[], dict[str, Any]],
     get_vlm: Callable[[], dict[str, Any]] | None = None,
     set_vlm: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1538,7 +1590,7 @@ def serve_webui(
     delete_prompt: Callable[[str], dict[str, Any]] | None = None,
     list_skills: Callable[[], dict[str, Any]] | None = None,
     get_screen_jpeg: Callable[..., Any] | None = None,
-    get_screen_config: Callable[[], dict[str, Any]] | None = None,
+    get_screen_config: Callable[..., dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     set_target: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:

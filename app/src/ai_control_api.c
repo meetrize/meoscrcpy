@@ -970,6 +970,30 @@ handle_client(struct sc_ai_control_api *api, sc_socket client) {
     net_close(client);
 }
 
+struct sc_ai_client_job {
+    struct sc_ai_control_api *api;
+    sc_socket client;
+};
+
+static int
+run_ai_client(void *userdata) {
+    struct sc_ai_client_job *job = userdata;
+    struct sc_ai_control_api *api = job->api;
+    sc_socket client = job->client;
+    free(job);
+
+    handle_client(api, client);
+
+    sc_mutex_lock(&api->mutex);
+    assert(api->client_threads > 0);
+    --api->client_threads;
+    if (api->client_threads == 0) {
+        sc_cond_signal(&api->clients_done);
+    }
+    sc_mutex_unlock(&api->mutex);
+    return 0;
+}
+
 static int
 run_ai_control_api(void *userdata) {
     struct sc_ai_control_api *api = userdata;
@@ -986,7 +1010,36 @@ run_ai_control_api(void *userdata) {
         if (client == SC_SOCKET_NONE) {
             break;
         }
-        handle_client(api, client);
+
+        // Handle each connection on its own thread so a long-polling
+        // /v1/frame.jpg does not block /v1/input/touch (macOS RST / Errno 54).
+        struct sc_ai_client_job *job = malloc(sizeof(*job));
+        if (!job) {
+            LOG_OOM();
+            handle_client(api, client);
+            continue;
+        }
+        job->api = api;
+        job->client = client;
+
+        sc_mutex_lock(&api->mutex);
+        ++api->client_threads;
+        sc_mutex_unlock(&api->mutex);
+
+        SDL_Thread *t = SDL_CreateThread(run_ai_client, "scrcpy-ai-cli", job);
+        if (!t) {
+            sc_mutex_lock(&api->mutex);
+            --api->client_threads;
+            if (api->client_threads == 0) {
+                sc_cond_signal(&api->clients_done);
+            }
+            sc_mutex_unlock(&api->mutex);
+            LOGW("AI API: could not spawn client thread, handling inline");
+            handle_client(api, client);
+            free(job);
+            continue;
+        }
+        SDL_DetachThread(t);
     }
     return 0;
 }
@@ -1020,6 +1073,11 @@ sc_ai_control_api_init(struct sc_ai_control_api *api,
         free(api->token);
         return false;
     }
+    if (!sc_cond_init(&api->clients_done)) {
+        sc_mutex_destroy(&api->mutex);
+        free(api->token);
+        return false;
+    }
     return true;
 }
 
@@ -1031,7 +1089,8 @@ sc_ai_control_api_start(struct sc_ai_control_api *api) {
         return false;
     }
 
-    if (!net_listen(api->server_socket, api->bind_addr, api->bind_port, 4)) {
+    // Large backlog: WebUI opens many short-lived sockets (frame + touch + CORS).
+    if (!net_listen(api->server_socket, api->bind_addr, api->bind_port, 128)) {
         LOGE("AI API: could not listen on port %" PRIu16, api->bind_port);
         net_close(api->server_socket);
         api->server_socket = SC_SOCKET_NONE;
@@ -1069,6 +1128,12 @@ void
 sc_ai_control_api_join(struct sc_ai_control_api *api) {
     if (api->server_socket != SC_SOCKET_NONE) {
         sc_thread_join(&api->thread, NULL);
+        // Wait for per-connection workers so destroy is safe.
+        sc_mutex_lock(&api->mutex);
+        while (api->client_threads > 0) {
+            sc_cond_wait(&api->clients_done, &api->mutex);
+        }
+        sc_mutex_unlock(&api->mutex);
     }
 }
 
@@ -1080,5 +1145,6 @@ sc_ai_control_api_destroy(struct sc_ai_control_api *api) {
     }
     free(api->token);
     api->token = NULL;
+    sc_cond_destroy(&api->clients_done);
     sc_mutex_destroy(&api->mutex);
 }
