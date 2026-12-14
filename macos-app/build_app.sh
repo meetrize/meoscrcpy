@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # 用本仓库已编译的 scrcpy（BUILDDIR，默认 x）打包「小米手机.app」
+# 默认开启 AI API，并捆绑 ai-agent；安装到系统 /Applications（可用 INSTALL_DIR 覆盖）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILDDIR="${1:-$ROOT/x}"
 OUT_DIR="$ROOT/macos-app"
 APP="$OUT_DIR/小米手机.app"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
+INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 
 if [[ ! -x "$BUILDDIR/app/scrcpy" ]]; then
   echo "找不到已编译的 scrcpy: $BUILDDIR/app/scrcpy" >&2
@@ -40,26 +41,48 @@ if [[ -f "$ROOT/app/data/disconnected.png" ]]; then
   cp "$ROOT/app/data/disconnected.png" "$APP/Contents/Resources/disconnected.png"
 fi
 
+# 捆绑 AI Agent（不含 venv / runs 缓存）
+AI_DST="$APP/Contents/Resources/ai-agent"
+mkdir -p "$AI_DST"
+rsync -a --delete \
+  --exclude '.venv/' \
+  --exclude 'runs/' \
+  --exclude '__pycache__/' \
+  --exclude '*.pyc' \
+  --exclude '.DS_Store' \
+  --exclude 'config.toml' \
+  "$ROOT/ai-agent/" "$AI_DST/"
+# 保留示例配置；若本机有 config.toml 也一并带上（含模型配置）
+cp "$ROOT/ai-agent/config.example.toml" "$AI_DST/config.example.toml" 2>/dev/null || true
+if [[ -f "$ROOT/ai-agent/config.toml" ]]; then
+  cp "$ROOT/ai-agent/config.toml" "$AI_DST/config.toml"
+fi
+chmod +x "$AI_DST/open_ui.sh" 2>/dev/null || true
+
 # App 图标
 if [[ -f /tmp/AppIcon2.icns ]]; then
   cp /tmp/AppIcon2.icns "$APP/Contents/Resources/AppIcon.icns"
 elif [[ -f "$ROOT/app/data/scrcpy.png" ]]; then
-  sips -s format icns "$ROOT/app/data/scrcpy.png" --out "$APP/Contents/Resources/AppIcon.icns" >/dev/null
+  sips -s format icns "$ROOT/app/data/scrcpy.png" --out "$APP/Contents/Resources/AppIcon.icns" >/dev/null 2>&1 || true
 fi
 
 # 清理下载残留
 rm -f "$OUT_DIR/scrcpy-macos.tar.gz"
 rm -rf "$OUT_DIR"/scrcpy-macos-*
 
-# 安装到 ~/Applications（可双击 / Spotlight）
+# 安装到系统 Applications（或 INSTALL_DIR）
 mkdir -p "$INSTALL_DIR"
-rm -rf "$INSTALL_DIR/小米手机.app"
-cp -R "$APP" "$INSTALL_DIR/小米手机.app"
+TARGET="$INSTALL_DIR/小米手机.app"
+echo "安装到: $TARGET"
+rm -rf "$TARGET"
+cp -R "$APP" "$TARGET"
 
 # 刷新 Launch Services 图标/名称
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "$INSTALL_DIR/小米手机.app" >/dev/null 2>&1 || true
+  -f "$TARGET" >/dev/null 2>&1 || true
 
 echo "已生成: $APP"
-echo "已安装: $INSTALL_DIR/小米手机.app"
-echo "双击「小米手机」即可连接设备 64e9b4e6（Xiaomi 13 Ultra）"
+echo "已安装: $TARGET"
+echo "默认参数: --ai-api=127.0.0.1:27184 （可用环境变量 SCRCPY_AI_API=off 关闭）"
+echo "AI Agent: $TARGET/Contents/Resources/ai-agent"
+echo "双击「小米手机」即可连接设备并启用 AI 操作"

@@ -1,0 +1,36 @@
+[scrcpy]
+base_url = "http://127.0.0.1:27184"
+token = ""
+
+[agent]
+max_steps = 20
+action_delay_ms = 400
+backend = "scrcpy"  # scrcpy | adb
+runs_dir = "runs"
+serial = ""  # optional; auto from scrcpy /v1/status when empty
+
+[perceive]
+mode = "hybrid"  # hybrid | vision | tree
+enable_tree = true
+enable_ocr = true
+wait_stable = true
+stable_timeout_ms = 3000
+
+[safety]
+enabled = true
+auto_confirm = false          # true = skip interactive confirm (危险，仅调试)
+min_interval_ms = 150
+package_allowlist = []        # 非空时仅允许这些包名（子串匹配）
+package_blocklist = []        # 命中则直接停止，例如 ["com.tencent.mm"]
+
+[webui]
+host = "127.0.0.1"
+port = 8765
+
+[vlm]
+# OpenAI-compatible chat completions endpoint (vision / multimodal)
+# Example (tokenpanda): api_base = "https://hub.tokenpanda.top/v1"
+api_base = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+timeout_sec = 60

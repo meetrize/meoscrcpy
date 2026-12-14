@@ -1,18 +1,22 @@
 #!/bin/bash
-# 小米手机 — 一键投屏连接 Xiaomi 13 Ultra
+# 小米手机 — 一键投屏连接 Xiaomi 13 Ultra（默认开启 AI API）
 set -euo pipefail
 
 DEVICE_SERIAL="64e9b4e6"
 WINDOW_TITLE="小米手机"
+AI_API_BIND="${SCRCPY_AI_API:-127.0.0.1:27184}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RES="$ROOT/Resources"
 SCRCPY_DIR="$RES/scrcpy"
+AI_AGENT_DIR="$RES/ai-agent"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/Volumes/SSD4T/dev/android/platform-tools:${PATH:-}"
 export ADB="${ADB:-}"
 export SCRCPY_SERVER_PATH="${SCRCPY_SERVER_PATH:-$SCRCPY_DIR/scrcpy-server}"
 export SCRCPY_ICON_DIR="${SCRCPY_ICON_DIR:-$RES}"
+# Toolbar AI button → bundled open_ui.sh
+export SCRCPY_AI_AGENT_DIR="${SCRCPY_AI_AGENT_DIR:-$AI_AGENT_DIR}"
 
 find_adb() {
   if [[ -n "${ADB}" && -x "${ADB}" ]]; then
@@ -80,9 +84,22 @@ fi
 
 notify "正在连接 Xiaomi 13 Ultra…"
 
+# 默认启用 AI Control API；若调用方已传 --ai-api=... 则不重复添加
+AI_ARGS=()
+has_ai_api=0
+for arg in "$@"; do
+  case "$arg" in
+    --ai-api|--ai-api=*) has_ai_api=1 ;;
+  esac
+done
+if [[ "$has_ai_api" -eq 0 && -n "$AI_API_BIND" && "$AI_API_BIND" != "0" && "$AI_API_BIND" != "off" ]]; then
+  AI_ARGS+=(--ai-api="$AI_API_BIND")
+fi
+
 # 使用本仓库修改过的 scrcpy；额外参数可从命令行传入
 exec "$SCRCPY_DIR/scrcpy" \
   -s "$DEVICE_SERIAL" \
   --window-title="$WINDOW_TITLE" \
   --stay-awake \
+  "${AI_ARGS[@]}" \
   "$@"
