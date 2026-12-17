@@ -1,0 +1,29 @@
+id: douyin
+name: 抖音
+priority: 40
+packages:
+  - com.ss.android.ugc.aweme
+task_match:
+  - 抖音
+  - douyin
+  - tiktok
+system_addendum: |
+  App skill — Douyin (抖音):
+  - Feed is often canvas-heavy; swipe up/down for next/prev video when tree is sparse.
+  - Search via top/bottom 搜索; avoid accidental live gifts / purchases (ask_user).
+  - Prefer description/text selectors when available; else use careful x/y.
+user_hints: |
+  Douyin playbook: 搜索关键词 → 进结果 → 观看用上滑；互动前确认目标按钮文案.
+selectors:
+  搜索:
+    textContains: "搜索"
+  首页:
+    textContains: "首页"
+  我:
+    textContains: "我"
+  朋友:
+    textContains: "朋友"
+flow:
+  - 确认在抖音内
+  - 搜索或底栏导航
+  - 视频流用上滑切换

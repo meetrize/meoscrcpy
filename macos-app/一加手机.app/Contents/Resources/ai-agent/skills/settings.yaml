@@ -1,0 +1,34 @@
+id: settings
+name: 系统设置
+priority: 30
+packages:
+  - com.android.settings
+  - com.android.systemui
+task_match:
+  - 设置
+  - 打开设置
+  - Wi-?Fi|蓝牙|显示|电池
+system_addendum: |
+  App skill — Settings:
+  - Use search inside Settings when the target page is nested.
+  - Toggle switches carefully; prefer tapping the row label then the switch.
+  - Prefer textContains selectors matching Chinese labels (WLAN/蓝牙/显示…).
+user_hints: |
+  Settings playbook: 打开设置 → 搜索目标项 → 进入 → 切换开关/选项.
+selectors:
+  搜索:
+    textContains: "搜索"
+  WLAN:
+    textContains: "WLAN"
+  WiFi:
+    textContains: "Wi‑Fi"
+  蓝牙:
+    textContains: "蓝牙"
+  显示:
+    textContains: "显示"
+  电池:
+    textContains: "电池"
+flow:
+  - 打开设置应用
+  - 搜索或滚动找到目标项
+  - 进入并完成开关/选项

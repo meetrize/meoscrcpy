@@ -1,0 +1,26 @@
+id: meituan
+name: 美团
+priority: 50
+packages:
+  - com.sankuai.meituan
+task_match:
+  - 美团
+system_addendum: |
+  App skill — Meituan (美团):
+  - Use homepage search for shops/food; bottom tabs for 外卖/到店/我的.
+  - Order/pay flows require ask_user before 提交订单 / 支付.
+user_hints: |
+  Meituan playbook: 首页搜索 → 选店/商品 → 下单前 ask_user.
+selectors:
+  搜索:
+    textContains: "搜索"
+  外卖:
+    textContains: "外卖"
+  我的:
+    textContains: "我的"
+  首页:
+    textContains: "首页"
+flow:
+  - 确认在美团内
+  - 搜索或底栏进入业务
+  - 支付前 ask_user

@@ -1,0 +1,30 @@
+id: alipay
+name: 支付宝
+priority: 20
+packages:
+  - com.eg.android.AlipayGphone
+task_match:
+  - 支付宝
+  - alipay
+system_addendum: |
+  App skill — Alipay (支付宝):
+  - Prefer bottom tabs / search for navigation.
+  - Never confirm payment, transfer, or bind-card alone; use ask_user for 支付/付款/确认付款.
+  - Prefer selectors over raw coordinates.
+user_hints: |
+  Alipay playbook: 首页搜索或底栏入口 → 目标页面 → 填写 → 敏感确认交给用户.
+selectors:
+  首页:
+    textContains: "首页"
+  理财:
+    textContains: "理财"
+  消息:
+    textContains: "消息"
+  我的:
+    textContains: "我的"
+  搜索:
+    textContains: "搜索"
+flow:
+  - 确认在支付宝内
+  - 用搜索或底栏进入目标功能
+  - 支付类操作必须 ask_user

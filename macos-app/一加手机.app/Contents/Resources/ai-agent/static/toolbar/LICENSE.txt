@@ -1,0 +1,3 @@
+Toolbar icons are Material Design Icons by Google, licensed under Apache License 2.0.
+https://github.com/material-icons/material-icons-png
+https://github.com/google/material-design-icons
