@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Start the AI WebUI if needed, then open it in the default browser.
 # Optional: SCRCPY_AI_API_URL=http://127.0.0.1:PORT binds the UI to that phone window.
+# If the preferred WebUI port is occupied by something else, try the next free ports.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 HOST="${SCRCPY_AI_WEBUI_HOST:-127.0.0.1}"
-PORT="${SCRCPY_AI_WEBUI_PORT:-8765}"
-BASE_URL="http://${HOST}:${PORT}/"
+PREFERRED_PORT="${SCRCPY_AI_WEBUI_PORT:-8765}"
+PORT_TRIES="${SCRCPY_AI_WEBUI_PORT_TRIES:-20}"
 API_URL="${SCRCPY_AI_API_URL:-}"
 USER_VENV="${SCRCPY_AI_VENV:-$HOME/Library/Application Support/scrcpy/ai-agent-venv}"
 
@@ -83,9 +84,58 @@ python_bin() {
   exit 1
 }
 
-already_up() {
+is_our_webui() {
   # Use /api/ping (no scrcpy probe) so readiness is never blocked.
-  curl -sf --max-time 1 "http://${HOST}:${PORT}/api/ping" >/dev/null 2>&1
+  local p="$1"
+  curl -sf --max-time 1 "http://${HOST}:${p}/api/ping" >/dev/null 2>&1
+}
+
+port_in_use() {
+  local p="$1"
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1
+    return $?
+  fi
+  # Fallback when lsof is unavailable: successful connect => occupied.
+  if [[ -n "${BASH_VERSION:-}" ]]; then
+    (echo >/dev/tcp/"$HOST"/"$p") >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
+# Prefer an already-running WebUI near the preferred port; otherwise first free port.
+pick_port() {
+  local i p
+  local tries="$PORT_TRIES"
+  if ! [[ "$tries" =~ ^[1-9][0-9]*$ ]]; then
+    tries=20
+  fi
+
+  for (( i = 0; i < tries; i++ )); do
+    p=$((PREFERRED_PORT + i))
+    if is_our_webui "$p"; then
+      echo "$p"
+      return 0
+    fi
+  done
+
+  for (( i = 0; i < tries; i++ )); do
+    p=$((PREFERRED_PORT + i))
+    if ! port_in_use "$p"; then
+      if (( i > 0 )); then
+        echo "Preferred port ${PREFERRED_PORT} busy; using ${p}" >&2
+      fi
+      echo "$p"
+      return 0
+    fi
+    if (( i == 0 )); then
+      echo "Port ${p} is in use by another process; trying next ports..." >&2
+    fi
+  done
+
+  echo "No free WebUI port in ${PREFERRED_PORT}..$((PREFERRED_PORT + tries - 1))" >&2
+  return 1
 }
 
 urlencode() {
@@ -102,12 +152,14 @@ urlencode() {
   printf '%s' "$out"
 }
 
+PORT="$(pick_port)"
+BASE_URL="http://${HOST}:${PORT}/"
 OPEN_URL="$BASE_URL"
 if [[ -n "$API_URL" ]]; then
   OPEN_URL="${BASE_URL}?api=$(urlencode "$API_URL")"
 fi
 
-if ! already_up; then
+if ! is_our_webui "$PORT"; then
   PY="$(python_bin)"
   echo "Starting WebUI with: $PY -m agent ui --host $HOST --port $PORT" >&2
   # Ensure import path + optional per-window AI API target for the new process.
@@ -122,22 +174,39 @@ if ! already_up; then
     if [[ -n "$API_URL" ]]; then
       export SCRCPY_AI_API_URL="$API_URL"
     fi
+    # Python may still bump the port on a rare race; we re-discover below.
     exec nohup "$PY" -m agent ui --host "$HOST" --port "$PORT" \
+      --port-tries "$PORT_TRIES" \
       >>"$ROOT/runs/webui.log" 2>&1
   ) >/dev/null 2>&1 &
   disown $! 2>/dev/null || true
+
+  ready_port=""
   for _ in $(seq 1 75); do
-    if already_up; then
-      break
-    fi
+    for (( i = 0; i < PORT_TRIES; i++ )); do
+      cand=$((PREFERRED_PORT + i))
+      if is_our_webui "$cand"; then
+        ready_port="$cand"
+        break 2
+      fi
+    done
     sleep 0.2
   done
-  if ! already_up; then
+  if [[ -z "$ready_port" ]]; then
     echo "WebUI failed to start. Last log:" >&2
     tail -n 80 "$ROOT/runs/webui.log" >&2 || true
     echo "Fix deps then retry:" >&2
     echo "  /usr/bin/python3 -m venv \"$USER_VENV\" && \"$USER_VENV/bin/pip\" install -r \"$ROOT/requirements.txt\"" >&2
     exit 1
+  fi
+  if [[ "$ready_port" != "$PORT" ]]; then
+    echo "WebUI bound ${ready_port} (requested ${PORT})" >&2
+    PORT="$ready_port"
+    BASE_URL="http://${HOST}:${PORT}/"
+    OPEN_URL="$BASE_URL"
+    if [[ -n "$API_URL" ]]; then
+      OPEN_URL="${BASE_URL}?api=$(urlencode "$API_URL")"
+    fi
   fi
 elif [[ -n "$API_URL" ]]; then
   # WebUI already running — retarget it to this phone window before opening.

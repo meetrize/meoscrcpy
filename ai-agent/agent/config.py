@@ -41,6 +41,7 @@ DEFAULTS: dict[str, Any] = {
     "webui": {
         "host": "127.0.0.1",
         "port": 8765,
+        "port_tries": 20,
     },
     "vlm": {
         "api_base": "https://api.openai.com/v1",

@@ -133,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ui = sub.add_parser("ui", help="open local WebUI (task / pause / logs)")
     p_ui.add_argument("--host", default=None)
     p_ui.add_argument("--port", type=int, default=None)
+    p_ui.add_argument(
+        "--port-tries",
+        type=int,
+        default=None,
+        help="if preferred port is busy, try this many consecutive ports (default 20)",
+    )
 
     p_smoke = sub.add_parser("smoke", help="Phase 0 ADB smoke")
     p_smoke.add_argument("--task", default="")
@@ -545,7 +551,12 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as e:
                 return {"ok": False, "error": str(e)}
 
-        serve_webui(
+        port_tries = int(
+            args.port_tries
+            if args.port_tries is not None
+            else cfg.get("webui", {}).get("port_tries") or 20
+        )
+        httpd = serve_webui(
             host=host,
             port=port,
             session=session,
@@ -566,9 +577,11 @@ def main(argv: list[str] | None = None) -> int:
             get_screen_config=get_screen_config,
             screen_action=screen_action,
             set_target=set_target,
+            port_tries=port_tries,
         )
+        bound_port = int(httpd.server_address[1])
         # Flush immediately so open_ui.sh can detect readiness.
-        print(f"WebUI: http://{host}:{port}", flush=True)
+        print(f"WebUI: http://{host}:{bound_port}", flush=True)
         print("Ctrl+C to quit", flush=True)
         try:
             while True:

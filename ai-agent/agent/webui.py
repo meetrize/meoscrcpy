@@ -1593,6 +1593,7 @@ def serve_webui(
     get_screen_config: Callable[..., dict[str, Any]] | None = None,
     screen_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     set_target: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    port_tries: int = 20,
 ) -> ThreadingHTTPServer:
     handler = make_handler(
         session,
@@ -1618,7 +1619,30 @@ def serve_webui(
     class ReusableServer(ThreadingHTTPServer):
         allow_reuse_address = True
 
-    httpd = ReusableServer((host, port), handler)
-    thread = threading.Thread(target=httpd.serve_forever, name="ai-webui", daemon=True)
-    thread.start()
-    return httpd
+    tries = max(1, int(port_tries))
+    last_err: OSError | None = None
+    for offset in range(tries):
+        candidate = port + offset
+        try:
+            httpd = ReusableServer((host, candidate), handler)
+        except OSError as e:
+            last_err = e
+            if offset + 1 < tries:
+                print(
+                    f"WebUI port {candidate} unavailable ({e}); trying {candidate + 1}",
+                    flush=True,
+                )
+            continue
+        if candidate != port:
+            print(
+                f"WebUI preferred port {port} busy; bound {host}:{candidate}",
+                flush=True,
+            )
+        thread = threading.Thread(
+            target=httpd.serve_forever, name="ai-webui", daemon=True
+        )
+        thread.start()
+        return httpd
+
+    assert last_err is not None
+    raise last_err
