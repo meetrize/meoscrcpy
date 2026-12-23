@@ -38,6 +38,19 @@ def _resolve_toolbar_icon_dir() -> Path:
 
 _TOOLBAR_ICON_DIR = _resolve_toolbar_icon_dir()
 
+
+def _resolve_map_html_path() -> Path:
+    """Locate the virtual-GPS map page in repo or packaged .app layouts."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[1] / "map.html",  # dev checkout: <repo>/ai-agent/map.html
+        here.parents[1] / "static" / "map.html",  # packaged fallback
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return candidates[0]
+
 _HEALTH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-health")
 _health_lock = threading.Lock()
 _health_cache: dict[str, Any] = {
@@ -1314,6 +1327,18 @@ def make_handler(
                 return
             if path == "/api/ping":
                 self._json(200, {"ok": True})
+                return
+            if path == "/map":
+                try:
+                    data = _resolve_map_html_path().read_bytes()
+                except OSError:
+                    self._json(404, {"ok": False, "error": "map page missing"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if path.startswith("/icons/toolbar/"):
                 name = path.rsplit("/", 1)[-1]

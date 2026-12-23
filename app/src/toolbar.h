@@ -13,7 +13,7 @@
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 40
-#define SC_TOOLBAR_BTN_COUNT 20
+#define SC_TOOLBAR_BTN_COUNT 21
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 #define SC_TOAST_PATH_MAX 512

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>虚拟定位</title>
+<style>
+  html, body { margin: 0; height: 100%; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #map { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; top: 12px; left: 12px; z-index: 10;
+    background: rgba(255,255,255,0.96); border-radius: 12px;
+    padding: 12px 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.15);
+    max-width: 340px;
+  }
+  #panel h3 { margin: 0 0 6px; font-size: 14px; color: #333; }
+  #coords { font-size: 12px; color: #666; line-height: 1.6; margin-bottom: 10px; min-height: 20px; }
+  #coords .dim { color: #999; }
+  .row { display: flex; gap: 8px; }
+  button {
+    flex: 1; border: none; border-radius: 8px; padding: 9px 10px;
+    font-size: 13px; cursor: pointer; color: #fff;
+  }
+  #apply { background: #2f80ed; }
+  #apply:hover { background: #2368c4; }
+  #disable { background: #e04f4f; }
+  #disable:hover { background: #c43b3b; }
+  #status { font-size: 12px; margin-top: 8px; min-height: 16px; }
+  #status.ok { color: #1a9c50; }
+  #status.err { color: #d33; }
+  .hint { font-size: 11px; color: #999; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h3></h3>📌 虚拟定位</h3>
+  <div id="coords">在地图上点击选择位置</div>
+  <div class="row">
+    <button id="apply">应用此定位</button>
+    <button id="disable">关闭虚拟定位</button>
+  </div>
+  <div id="status"></div>
+  <div class="hint" id="apiHint"></div>
+</div>
+
+<script>
+  window._AMapSecurityConfig = { securityJsCode: '18e56f8c87fcb1e505535b7b7c28eba0' };
+</script>
+<script src="https://webapi.amap.com/maps?v=2.0&key=c151d4d73a95b3fcd4d2afb918bb35e8"></script>
+<script>
+  // Read the target scrcpy AI Control API from ?api=... (optional ?token=...)
+  function getQuery() {
+    const q = {};
+    location.search.replace(/^\?/, '').split('&').forEach(function (kv) {
+      if (!kv) return;
+      const i = kv.indexOf('=');
+      if (i < 0) { q[decodeURIComponent(kv)] = ''; }
+      else { q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1)); }
+    });
+    return q;
+  }
+  const query = getQuery();
+  const API = (query.api || '').replace(/\/$/, '');
+  const TOKEN = query.token || '';
+  const statusEl = document.getElementById('status');
+  const coordsEl = document.getElementById('coords');
+  document.getElementById('apiHint').textContent =
+    API ? ('目标：' + API) : '⚠ 未指定 scrcpy 控制接口（缺 ?api= 参数）';
+
+  let marker = null;
+  let selected = null;
+
+  const map = new AMap.Map('map', {
+    zoom: 14,
+    center: [121.4737, 31.2304],
+    viewMode: '2D'
+  });
+
+  // Geolocation (browser) to center the map initially, if permitted.
+  AMap.plugin('AMap.Geolocation', function () {
+    const geolocation = new AMap.Geolocation({
+      enableHighAccuracy: true,
+      timeout: 4000
+    });
+    geolocation.getCurrentPosition(function (status, result) {
+      if (status === 'complete' && result && result.position) {
+        map.setCenter([result.position.lng, result.position.lat]);
+      }
+    });
+  });
+
+  map.on('click', function (e) {
+    selected = { lat: e.lnglat.getLat(), lng: e.lnglat.getLng() };
+    if (marker) { map.remove(marker); }
+    marker = new AMap.Marker({ position: [selected.lng, selected.lat], draggable: true });
+    marker.setMap(map);
+    marker.on('dragend', function () {
+      const p = marker.getPosition();
+      selected = { lat: p.getLat(), lng: p.getLng() };
+      renderCoords();
+    });
+    renderCoords();
+  });
+
+  function renderCoords() {
+    if (!selected) { coordsEl.textContent = '在地图上点击选择位置'; return; }
+    coordsEl.innerHTML =
+      '经度 <b>' + selected.lng.toFixed(7) + '</b> · 纬度 <b>' + selected.lat.toFixed(7) + '</b>';
+  }
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = cls || '';
+  }
+
+  async function setLocation(enabled) {
+    if (!API) { setStatus('未配置控制接口，无法下发', 'err'); return; }
+    const body = { enabled: enabled };
+    if (enabled) {
+      if (!selected) { setStatus('请先在地图上点击选择位置', 'err'); return; }
+      body.lat = selected.lat;
+      body.lng = selected.lng;
+      body.accuracy = 10;
+    }
+    setStatus(enabled ? '下发中…' : '关闭中…', '');
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (TOKEN) { headers['Authorization'] = 'Bearer ' + TOKEN; }
+      const r = await fetch(API + '/v1/location', {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify(body)
+      });
+      const j = await r.json().catch(function () { return {}; });
+      if (r.ok && j.ok) {
+        setStatus(enabled ? '✅ 已应用定位' : '✅ 已关闭', 'ok');
+      } else {
+        setStatus('❌ ' + (j.message || j.error || ('HTTP ' + r.status)), 'err');
+      }
+    } catch (e) {
+      setStatus('❌ 请求失败：' + e, 'err');
+    }
+  }
+
+  document.getElementById('apply').onclick = function () { setLocation(true); };
+  document.getElementById('disable').onclick = function () { setLocation(false); };
+</script>
+</body>
+</html>

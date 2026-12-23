@@ -1,0 +1,6 @@
+id=fakeloc
+name=Virtual GPS (strong hiding)
+version=v0.1.0
+versionCode=1
+author=scrcpy
+description=Hook android.location.LocationManager to return a fake GPS location (isFromMockProvider=false) for all apps. Coordinates come from the scrcpy virtual-GPS map via system properties.

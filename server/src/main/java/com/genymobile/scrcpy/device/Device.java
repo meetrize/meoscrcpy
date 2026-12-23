@@ -15,9 +15,13 @@ import com.genymobile.scrcpy.wrappers.WindowManager;
 
 import android.annotation.SuppressLint;
 import android.app.ActivityOptions;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.location.Criteria;
+import android.location.Location;
+import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -27,13 +31,21 @@ import android.view.InputEvent;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 public final class Device {
 
     public static final int DISPLAY_ID_NONE = -1;
+
+    // Writable by the shell user and readable by a root Zygisk module.
+    public static final String FAKE_LOCATION_PATH = "/data/local/tmp/fake_loc.json";
 
     public static final int POWER_MODE_OFF = SurfaceControl.POWER_MODE_OFF;
     public static final int POWER_MODE_NORMAL = SurfaceControl.POWER_MODE_NORMAL;
@@ -322,5 +334,126 @@ public final class Device {
 
     public static void sendBroadcast(Intent intent) {
         ServiceManager.getActivityManager().sendBroadcast(intent);
+    }
+
+    /**
+     * Write the requested fake GPS coordinates to a control file read by the
+     * device-side Zygisk location-spoof module, and publish them as system
+     * properties (via `resetprop`) so app processes can read them.
+     *
+     * Phase 1 additionally injects a mock location provider; phase 2 will
+     * replace that with a framework hook.
+     */
+    public static void setFakeLocation(boolean enabled, double lat, double lng, float accuracy) {
+        writeFakeLocationFile(enabled, lat, lng, accuracy);
+        setFakeLocationProps(enabled, lat, lng, accuracy);
+        setMockLocation(enabled, lat, lng, accuracy);
+    }
+
+    /**
+     * Publish the fake coordinates as system properties readable by app
+     * processes (the Zygisk / Xposed hook reads these). The file in
+     * /data/local/tmp is NOT app-readable due to SELinux (shell_data_file), so
+     * Magisk `resetprop` properties are the real control channel.
+     */
+    private static void setFakeLocationProps(boolean enabled, double lat, double lng, float accuracy) {
+        String cmd = String.format(Locale.US,
+                "/product/bin/resetprop persist.sys.fakeloc.enabled %d && "
+                        + "/product/bin/resetprop persist.sys.fakeloc.lat %.7f && "
+                        + "/product/bin/resetprop persist.sys.fakeloc.lng %.7f && "
+                        + "/product/bin/resetprop persist.sys.fakeloc.accuracy %.2f",
+                enabled ? 1 : 0, lat, lng, (double) accuracy);
+
+        try {
+            Process process = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
+            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                Ln.w("Timed out setting fake location properties via su");
+                return;
+            }
+            int exit = process.exitValue();
+            java.io.InputStream err = process.getErrorStream();
+            byte[] buf = new byte[256];
+            int n = err.read(buf);
+            String errText = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8).trim() : "";
+            if (exit != 0 || !errText.isEmpty()) {
+                Ln.w("resetprop exit=" + exit + " err=" + errText);
+            } else {
+                Ln.i("Fake location properties set (exit 0)");
+            }
+        } catch (Exception e) {
+            Ln.w("Could not set fake location properties via su", e);
+        }
+    }
+
+    private static void writeFakeLocationFile(boolean enabled, double lat, double lng, float accuracy) {
+        String json = String.format(Locale.US,
+                "{\"enabled\":%s,\"lat\":%.7f,\"lng\":%.7f,\"accuracy\":%.2f,\"provider\":\"gps\",\"updated_at\":%d}",
+                enabled ? "true" : "false", lat, lng, (double) accuracy, System.currentTimeMillis());
+
+        File file = new File(FAKE_LOCATION_PATH);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            Ln.i("Fake location written to " + FAKE_LOCATION_PATH + ": " + json);
+        } catch (IOException e) {
+            Ln.e("Could not write fake location file " + FAKE_LOCATION_PATH, e);
+        }
+    }
+
+    /**
+     * Inject (or remove) a mock location provider overriding the GPS provider.
+     *
+     * This is detectable (Location.isFromMockProvider() == true), so it is only
+     * used as an intermediate step to validate the whole pipeline. The strong
+     * hiding is implemented by a Zygisk module in phase 2.
+     */
+    private static void setMockLocation(boolean enabled, double lat, double lng, float accuracy) {
+        LocationManager lm = (LocationManager) FakeContext.get().getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) {
+            Ln.w("LocationManager unavailable, mock location skipped");
+            return;
+        }
+
+        if (!enabled) {
+            try {
+                lm.removeTestProvider(LocationManager.GPS_PROVIDER);
+                Ln.i("Mock location provider removed");
+            } catch (Exception e) {
+                Ln.w("removeTestProvider failed (already removed?)", e);
+            }
+            return;
+        }
+
+        // Re-adding a provider that already exists throws IllegalArgumentException.
+        try {
+            lm.removeTestProvider(LocationManager.GPS_PROVIDER);
+        } catch (Exception ignored) {
+            // not present yet
+        }
+
+        try {
+            // Deprecated overload, but present and functional across API 21..36.
+            lm.addTestProvider(LocationManager.GPS_PROVIDER,
+                    false /* requiresNetwork */, false /* requiresSatellite */,
+                    false /* requiresCell */, false /* hasMonetaryCost */,
+                    true /* supportsAltitude */, true /* supportsSpeed */,
+                    true /* supportsBearing */,
+                    Criteria.POWER_LOW, Criteria.ACCURACY_FINE);
+        } catch (Exception e) {
+            Ln.w("addTestProvider failed (mock location not permitted?)", e);
+            return;
+        }
+
+        lm.setTestProviderEnabled(LocationManager.GPS_PROVIDER, true);
+
+        Location location = new Location(LocationManager.GPS_PROVIDER);
+        location.setLatitude(lat);
+        location.setLongitude(lng);
+        location.setAccuracy(accuracy);
+        location.setTime(System.currentTimeMillis());
+        location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+        lm.setTestProviderLocation(LocationManager.GPS_PROVIDER, location);
+
+        Ln.i("Mock location set to " + lat + "," + lng + " (accuracy " + accuracy + "m)");
     }
 }

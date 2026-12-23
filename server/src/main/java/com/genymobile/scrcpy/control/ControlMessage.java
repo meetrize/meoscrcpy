@@ -31,6 +31,7 @@ public final class ControlMessage {
     public static final int TYPE_RESIZE_DISPLAY = 21;
     public static final int TYPE_SCAN_FILE = 22;
     public static final int TYPE_GET_APPS = 23;
+    public static final int TYPE_SET_FAKE_LOCATION = 24;
 
     public static final long SEQUENCE_INVALID = 0;
 
@@ -61,6 +62,10 @@ public final class ControlMessage {
     private int productId;
     private int width;
     private int height;
+    private boolean fakeEnabled;
+    private double fakeLat;
+    private double fakeLng;
+    private float fakeAccuracy;
 
     private ControlMessage() {
     }
@@ -196,6 +201,16 @@ public final class ControlMessage {
         return msg;
     }
 
+    public static ControlMessage createSetFakeLocation(boolean enabled, double lat, double lng, float accuracy) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_SET_FAKE_LOCATION;
+        msg.fakeEnabled = enabled;
+        msg.fakeLat = lat;
+        msg.fakeLng = lng;
+        msg.fakeAccuracy = accuracy;
+        return msg;
+    }
+
     public int getType() {
         return type;
     }
@@ -286,5 +301,21 @@ public final class ControlMessage {
 
     public int getHeight() {
         return height;
+    }
+
+    public boolean getFakeEnabled() {
+        return fakeEnabled;
+    }
+
+    public double getFakeLat() {
+        return fakeLat;
+    }
+
+    public double getFakeLng() {
+        return fakeLng;
+    }
+
+    public float getFakeAccuracy() {
+        return fakeAccuracy;
     }
 }

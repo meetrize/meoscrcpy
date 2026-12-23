@@ -51,6 +51,7 @@ enum sc_control_msg_type {
     SC_CONTROL_MSG_TYPE_RESIZE_DISPLAY,
     SC_CONTROL_MSG_TYPE_SCAN_FILE,
     SC_CONTROL_MSG_TYPE_GET_APPS,
+    SC_CONTROL_MSG_TYPE_SET_FAKE_LOCATION,
 };
 
 enum sc_copy_key {
@@ -129,6 +130,12 @@ struct sc_control_msg {
         struct {
             char *path; // owned, to be freed by free()
         } scan_file;
+        struct {
+            bool enabled;
+            double lat;
+            double lng;
+            float accuracy;
+        } set_fake_location;
     };
 };
 

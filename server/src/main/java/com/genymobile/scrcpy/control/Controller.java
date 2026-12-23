@@ -419,6 +419,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 case ControlMessage.TYPE_SCAN_FILE:
                     scanFile(msg.getText());
                     return true;
+                case ControlMessage.TYPE_SET_FAKE_LOCATION:
+                    Device.setFakeLocation(msg.getFakeEnabled(), msg.getFakeLat(), msg.getFakeLng(), msg.getFakeAccuracy());
+                    return true;
                 default:
                     // fall through
             }

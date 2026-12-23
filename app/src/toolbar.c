@@ -68,6 +68,7 @@ enum sc_toolbar_action {
     SC_TB_SETTINGS,
     SC_TB_DEVICES,
     SC_TB_AI,
+    SC_TB_LOCATION,
     SC_TB_ADD,
 };
 
@@ -94,6 +95,7 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/settings.png",
     "toolbar/devices.png",
     "toolbar/ai.png",
+    "toolbar/location.png",
     "toolbar/add.png",
 };
 
@@ -942,7 +944,7 @@ file_is_executable(const char *path) {
 }
 
 static char *
-resolve_ai_open_ui_script(void) {
+resolve_ai_script(const char *name) {
     char *env = sc_get_env("SCRCPY_AI_AGENT_DIR");
     if (env && env[0]) {
         char *abs = make_absolute_path(env);
@@ -951,7 +953,7 @@ resolve_ai_open_ui_script(void) {
             return NULL;
         }
         char *script = NULL;
-        if (asprintf(&script, "%s/open_ui.sh", abs) < 0) {
+        if (asprintf(&script, "%s/%s", abs, name) < 0) {
             free(abs);
             return NULL;
         }
@@ -960,7 +962,7 @@ resolve_ai_open_ui_script(void) {
     }
 
     // From SCRCPY_SERVER_PATH=.../build/server/scrcpy-server
-    // → project_root/ai-agent/open_ui.sh  (up 3 levels from the file)
+    // → project_root/ai-agent/<name>  (up 3 levels from the file)
     char *server = sc_get_env("SCRCPY_SERVER_PATH");
     if (server && server[0]) {
         char *p = make_absolute_path(server);
@@ -972,7 +974,7 @@ resolve_ai_open_ui_script(void) {
         path_dirname_inplace(p); // .../build (e.g. x)
         path_dirname_inplace(p); // project root
         char *script = NULL;
-        if (asprintf(&script, "%s/ai-agent/open_ui.sh", p) < 0) {
+        if (asprintf(&script, "%s/ai-agent/%s", p, name) < 0) {
             free(p);
             return NULL;
         }
@@ -980,46 +982,47 @@ resolve_ai_open_ui_script(void) {
         return script;
     }
 
-    char *fallback = make_absolute_path("ai-agent/open_ui.sh");
-    return fallback ? fallback : strdup("ai-agent/open_ui.sh");
+    char fallback[512];
+    snprintf(fallback, sizeof(fallback), "ai-agent/%s", name);
+    char *abs = make_absolute_path(fallback);
+    return abs ? abs : strdup(fallback);
 }
 
 static void
-action_ai_assistant(struct sc_toolbar *tb) {
+launch_ai_script(struct sc_toolbar *tb, const char *name, const char *log_name) {
     assert(tb);
 
-    char *script = resolve_ai_open_ui_script();
+    char *script = resolve_ai_script(name);
     if (!script) {
         LOG_OOM();
         return;
     }
 
     if (!file_is_executable(script)) {
-        LOGE("AI assistant script not found or not executable: %s\n"
+        LOGE("%s not found or not executable: %s\n"
              "Set SCRCPY_AI_AGENT_DIR to the ai-agent directory, or run:\n"
-             "  cd ai-agent && ./open_ui.sh",
-             script);
+             "  cd ai-agent && ./%s",
+             name, script, name);
         free(script);
         return;
     }
 
-    LOGI("Opening AI assistant via %s", script);
+    LOGI("Opening %s via %s", name, script);
 
-    // Bind WebUI to THIS window's AI Control API (multi-device).
+    // Bind the UI to THIS window's AI Control API (multi-device).
     char api_url[64] = {0};
     if (tb->ai_api_enabled && tb->ai_api_port) {
         snprintf(api_url, sizeof(api_url), "http://127.0.0.1:%u",
                  (unsigned) tb->ai_api_port);
-        LOGI("AI assistant target: %s (serial=%s)", api_url,
+        LOGI("%s target: %s (serial=%s)", name, api_url,
              tb->serial ? tb->serial : "?");
     } else {
         LOGW("AI Control API is not enabled on this window; "
-             "WebUI may talk to another device");
+             "the UI may talk to another device");
     }
 
-    // Never wait on open_ui.sh here — it may bootstrap a venv / wait for the
+    // Never wait on the script — it may bootstrap a venv / wait for the
     // WebUI (several seconds). Waiting would freeze the toolbar UI.
-    // Background via a short-lived shell (same pattern as connect_selected_device).
     char *agent_dir = strdup(script);
     if (!agent_dir) {
         free(script);
@@ -1037,13 +1040,13 @@ action_ai_assistant(struct sc_toolbar *tb) {
         n = asprintf(&cmd,
                      "mkdir -p \"%s/runs\" && "
                      "SCRCPY_AI_API_URL=\"%s\" "
-                     "/bin/bash \"%s\" >>\"%s/runs/open_ui-launch.log\" 2>&1 &",
-                     agent_dir, api_url, script, agent_dir);
+                     "/bin/bash \"%s\" >>\"%s/runs/%s\" 2>&1 &",
+                     agent_dir, api_url, script, agent_dir, log_name);
     } else {
         n = asprintf(&cmd,
                      "mkdir -p \"%s/runs\" && "
-                     "/bin/bash \"%s\" >>\"%s/runs/open_ui-launch.log\" 2>&1 &",
-                     agent_dir, script, agent_dir);
+                     "/bin/bash \"%s\" >>\"%s/runs/%s\" 2>&1 &",
+                     agent_dir, script, agent_dir, log_name);
     }
     free(script);
     free(agent_dir);
@@ -1059,13 +1062,24 @@ action_ai_assistant(struct sc_toolbar *tb) {
                            SC_PROCESS_NO_STDOUT | SC_PROCESS_NO_STDERR);
     free(cmd);
     if (r != SC_PROCESS_SUCCESS) {
-        LOGE("Could not start AI assistant (open_ui.sh). "
-             "Set SCRCPY_AI_AGENT_DIR or run: cd ai-agent && ./open_ui.sh");
+        LOGE("Could not start %s. "
+             "Set SCRCPY_AI_AGENT_DIR or run: cd ai-agent && ./%s",
+             name, name);
         return;
     }
     // Only waits for /bin/sh (exits immediately after backgrounding).
     sc_process_close(pid);
     (void) tb;
+}
+
+static void
+action_ai_assistant(struct sc_toolbar *tb) {
+    launch_ai_script(tb, "open_ui.sh", "open_ui-launch.log");
+}
+
+static void
+action_location(struct sc_toolbar *tb) {
+    launch_ai_script(tb, "open_map.sh", "open_map-launch.log");
 }
 
 static void
@@ -2529,6 +2543,9 @@ activate_button(struct sc_toolbar *tb, int visual_index) {
             break;
         case SC_TB_AI:
             action_ai_assistant(tb);
+            break;
+        case SC_TB_LOCATION:
+            action_location(tb);
             break;
         case SC_TB_ADD:
             if (tb->editor.open) {

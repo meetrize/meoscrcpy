@@ -72,6 +72,20 @@ write_position(uint8_t *buf, const struct sc_position *position) {
     sc_write16be(&buf[10], position->screen_size.height);
 }
 
+static void
+write_double_be(uint8_t *buf, double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    sc_write64be(buf, bits);
+}
+
+static void
+write_float_be(uint8_t *buf, float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    sc_write32be(buf, bits);
+}
+
 // Write truncated string, and return the size
 static size_t
 write_string_payload(uint8_t *payload, const char *utf8, size_t max_len) {
@@ -194,6 +208,12 @@ sc_control_msg_serialize(const struct sc_control_msg *msg, uint8_t *buf) {
                                       SC_CONTROL_MSG_SCAN_FILE_PATH_MAX_LENGTH);
             return 1 + len;
         };
+        case SC_CONTROL_MSG_TYPE_SET_FAKE_LOCATION:
+            buf[1] = msg->set_fake_location.enabled ? 1 : 0;
+            write_double_be(&buf[2], msg->set_fake_location.lat);
+            write_double_be(&buf[10], msg->set_fake_location.lng);
+            write_float_be(&buf[18], msg->set_fake_location.accuracy);
+            return 22;
         case SC_CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL:
         case SC_CONTROL_MSG_TYPE_EXPAND_SETTINGS_PANEL:
         case SC_CONTROL_MSG_TYPE_COLLAPSE_PANELS:
@@ -352,6 +372,13 @@ sc_control_msg_log(const struct sc_control_msg *msg) {
             break;
         case SC_CONTROL_MSG_TYPE_GET_APPS:
             LOG_CMSG("get apps");
+            break;
+        case SC_CONTROL_MSG_TYPE_SET_FAKE_LOCATION:
+            LOG_CMSG("set fake location enabled=%d lat=%f lng=%f accuracy=%f",
+                     msg->set_fake_location.enabled ? 1 : 0,
+                     msg->set_fake_location.lat,
+                     msg->set_fake_location.lng,
+                     (double) msg->set_fake_location.accuracy);
             break;
         default:
             LOG_CMSG("unknown type: %u", (unsigned) msg->type);

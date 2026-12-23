@@ -65,6 +65,8 @@ public class ControlMessageReader {
                 return parseResizeDisplay();
             case ControlMessage.TYPE_SCAN_FILE:
                 return parseScanFile();
+            case ControlMessage.TYPE_SET_FAKE_LOCATION:
+                return parseSetFakeLocation();
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }
@@ -189,6 +191,14 @@ public class ControlMessageReader {
     private ControlMessage parseScanFile() throws IOException {
         String path = parseString();
         return ControlMessage.createScanFile(path);
+    }
+
+    private ControlMessage parseSetFakeLocation() throws IOException {
+        boolean enabled = dis.readByte() != 0;
+        double lat = Double.longBitsToDouble(dis.readLong());
+        double lng = Double.longBitsToDouble(dis.readLong());
+        float accuracy = Float.intBitsToFloat(dis.readInt());
+        return ControlMessage.createSetFakeLocation(enabled, lat, lng, accuracy);
     }
 
     private Position parsePosition() throws IOException {

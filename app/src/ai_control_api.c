@@ -202,6 +202,40 @@ json_get_number(const char *json, const char *key, double *out) {
 }
 
 static bool
+json_get_bool(const char *json, const char *key, bool *out) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (!p) {
+        return false;
+    }
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) {
+        return false;
+    }
+    ++p;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (!strncmp(p, "true", 4)) {
+        *out = true;
+        return true;
+    }
+    if (!strncmp(p, "false", 5)) {
+        *out = false;
+        return true;
+    }
+    // Numeric fallback (0 / 1)
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p) {
+        return false;
+    }
+    *out = v != 0;
+    return true;
+}
+
+static bool
 json_utf8_append(char *out, size_t out_size, size_t *j, unsigned codepoint) {
     if (codepoint <= 0x7F) {
         if (*j + 1 >= out_size) {
@@ -846,6 +880,49 @@ handle_app_start(struct sc_ai_control_api *api, sc_socket client,
 }
 
 static void
+handle_location(struct sc_ai_control_api *api, sc_socket client,
+                const char *body) {
+    if (!api->control_enabled || !api->controller) {
+        send_error(client, 503, "NO_CONTROL", "control disabled");
+        return;
+    }
+    bool enabled = true;
+    json_get_bool(body, "enabled", &enabled);
+
+    double lat = 0, lng = 0, accuracy = 10;
+    if (enabled) {
+        if (!json_get_number(body, "lat", &lat)
+                || !json_get_number(body, "lng", &lng)) {
+            send_error(client, 400, "BAD_REQUEST", "lat and lng required");
+            return;
+        }
+        if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+            send_error(client, 400, "BAD_COORD", "lat/lng out of range");
+            return;
+        }
+    }
+    json_get_number(body, "accuracy", &accuracy);
+    if (accuracy < 0) {
+        accuracy = 0;
+    }
+
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_SET_FAKE_LOCATION,
+        .set_fake_location = {
+            .enabled = enabled,
+            .lat = lat,
+            .lng = lng,
+            .accuracy = (float) accuracy,
+        },
+    };
+    if (!sc_controller_push_msg(api->controller, &msg)) {
+        send_error(client, 503, "BUSY", "could not set fake location");
+        return;
+    }
+    send_write_ok(client, next_write_seq(api));
+}
+
+static void
 handle_client(struct sc_ai_control_api *api, sc_socket client) {
     char *buf = malloc(SC_AI_HTTP_BUF_SIZE);
     if (!buf) {
@@ -957,6 +1034,8 @@ handle_client(struct sc_ai_control_api *api, sc_socket client) {
         handle_notification(api, client, body ? body : "");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/app/start")) {
         handle_app_start(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/location")) {
+        handle_location(api, client, body ? body : "");
     } else if (!strcmp(method, "OPTIONS")) {
         http_send_response(client, 204, "No Content", "text/plain", NULL, 0,
                            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"

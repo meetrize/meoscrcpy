@@ -154,9 +154,10 @@ urlencode() {
 
 PORT="$(pick_port)"
 BASE_URL="http://${HOST}:${PORT}/"
-OPEN_URL="$BASE_URL"
+OPEN_PATH="${SCRCPY_AI_OPEN_PATH:-/}"
+OPEN_URL="${BASE_URL%/}${OPEN_PATH}"
 if [[ -n "$API_URL" ]]; then
-  OPEN_URL="${BASE_URL}?api=$(urlencode "$API_URL")"
+  OPEN_URL="${OPEN_URL}?api=$(urlencode "$API_URL")"
 fi
 
 if ! is_our_webui "$PORT"; then
@@ -203,9 +204,9 @@ if ! is_our_webui "$PORT"; then
     echo "WebUI bound ${ready_port} (requested ${PORT})" >&2
     PORT="$ready_port"
     BASE_URL="http://${HOST}:${PORT}/"
-    OPEN_URL="$BASE_URL"
+    OPEN_URL="${BASE_URL%/}${OPEN_PATH}"
     if [[ -n "$API_URL" ]]; then
-      OPEN_URL="${BASE_URL}?api=$(urlencode "$API_URL")"
+      OPEN_URL="${OPEN_URL}?api=$(urlencode "$API_URL")"
     fi
   fi
 elif [[ -n "$API_URL" ]]; then
