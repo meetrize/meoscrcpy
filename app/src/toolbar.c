@@ -34,6 +34,7 @@
 #include "device_msg.h"
 #include "events.h"
 #include "screen.h"
+#include "ui/api_imgui.h"
 #include "ui/settings_imgui.h"
 #include "util/env.h"
 #include "util/file.h"
@@ -69,6 +70,7 @@ enum sc_toolbar_action {
     SC_TB_DEVICES,
     SC_TB_AI,
     SC_TB_LOCATION,
+    SC_TB_API,
     SC_TB_ADD,
 };
 
@@ -96,6 +98,7 @@ static const char *const ICON_FILES[SC_TOOLBAR_BTN_COUNT] = {
     "toolbar/devices.png",
     "toolbar/ai.png",
     "toolbar/location.png",
+    "toolbar/api.png",
     "toolbar/add.png",
 };
 
@@ -126,6 +129,8 @@ static const char *const PHONE_ICON_LABELS[SC_PHONE_ICON_COUNT] = {
 #define SC_TB_OPACITY_H 28
 #define SC_TB_INFO_W 300
 #define SC_TB_INFO_H 340
+#define SC_TB_API_W 460
+#define SC_TB_API_H 520
 #define SC_TB_DEVICES_W 320
 #define SC_TB_DEVICES_ROW_H 48
 #define SC_TB_DEVICES_PAD 12
@@ -393,6 +398,9 @@ static void close_opacity_popup(struct sc_toolbar *tb);
 static void close_info_popup(struct sc_toolbar *tb);
 static void close_settings_popup(struct sc_toolbar *tb);
 static void close_devices_popup(struct sc_toolbar *tb);
+static void close_api_popup(struct sc_toolbar *tb);
+static void open_api_popup(struct sc_toolbar *tb);
+static void render_api_popup(struct sc_toolbar *tb);
 static void close_toast(struct sc_toolbar *tb);
 static void open_devices_popup(struct sc_toolbar *tb);
 static void render_devices_popup(struct sc_toolbar *tb);
@@ -1133,6 +1141,9 @@ action_pin_toggle(struct sc_toolbar *tb) {
     if (tb->info_window) {
         SDL_SetWindowAlwaysOnTop(tb->info_window, tb->always_on_top);
     }
+    if (tb->api_window) {
+        SDL_SetWindowAlwaysOnTop(tb->api_window, tb->always_on_top);
+    }
     if (tb->devices_window) {
         SDL_SetWindowAlwaysOnTop(tb->devices_window, tb->always_on_top);
     }
@@ -1634,6 +1645,11 @@ close_info_popup(struct sc_toolbar *tb) {
 }
 
 static void
+close_api_popup(struct sc_toolbar *tb) {
+    sc_api_imgui_close(tb);
+}
+
+static void
 close_devices_popup(struct sc_toolbar *tb) {
     if (tb->devices_renderer) {
         SDL_DestroyRenderer(tb->devices_renderer);
@@ -1858,6 +1874,7 @@ open_devices_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
     close_settings_popup(tb);
+    close_api_popup(tb);
     refresh_devices_list(tb);
 
     int h = devices_popup_height(tb);
@@ -2249,6 +2266,7 @@ open_opacity_popup(struct sc_toolbar *tb) {
     close_info_popup(tb);
     close_settings_popup(tb);
     close_devices_popup(tb);
+    close_api_popup(tb);
     if (tb->opacity_window) {
         SDL_RaiseWindow(tb->opacity_window);
         return;
@@ -2276,10 +2294,22 @@ open_opacity_popup(struct sc_toolbar *tb) {
 }
 
 static void
+open_api_popup(struct sc_toolbar *tb) {
+    close_opacity_popup(tb);
+    close_info_popup(tb);
+    close_settings_popup(tb);
+    close_devices_popup(tb);
+    if (!sc_api_imgui_open(tb)) {
+        LOGW("Could not open API popup (ImGui)");
+    }
+}
+
+static void
 open_info_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_settings_popup(tb);
     close_devices_popup(tb);
+    close_api_popup(tb);
     refresh_device_info(tb);
 
     if (tb->info_window) {
@@ -2311,6 +2341,7 @@ open_settings_popup(struct sc_toolbar *tb) {
     close_opacity_popup(tb);
     close_info_popup(tb);
     close_devices_popup(tb);
+    close_api_popup(tb);
     if (!sc_settings_imgui_open(tb)) {
         LOGW("Could not open settings (ImGui)");
     }
@@ -2442,6 +2473,11 @@ render_info_popup(struct sc_toolbar *tb) {
 }
 
 static void
+render_api_popup(struct sc_toolbar *tb) {
+    sc_api_imgui_render(tb);
+}
+
+static void
 render_settings_popup(struct sc_toolbar *tb) {
     sc_settings_imgui_render(tb);
 }
@@ -2469,6 +2505,7 @@ activate_button(struct sc_toolbar *tb, int visual_index) {
                 close_info_popup(tb);
                 close_settings_popup(tb);
                 close_devices_popup(tb);
+                close_api_popup(tb);
                 close_toast(tb);
                 sc_cb_editor_close(tb);
             }
@@ -2546,6 +2583,13 @@ activate_button(struct sc_toolbar *tb, int visual_index) {
             break;
         case SC_TB_LOCATION:
             action_location(tb);
+            break;
+        case SC_TB_API:
+            if (tb->show_api_panel) {
+                close_api_popup(tb);
+            } else {
+                open_api_popup(tb);
+            }
             break;
         case SC_TB_ADD:
             if (tb->editor.open) {
@@ -2712,6 +2756,7 @@ sc_toolbar_destroy(struct sc_toolbar *tb) {
     close_info_popup(tb);
     close_settings_popup(tb);
     close_devices_popup(tb);
+    close_api_popup(tb);
     close_toast(tb);
     sc_cb_editor_close(tb);
     sc_cb_editor_destroy(&tb->editor);
@@ -2854,6 +2899,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                    || (kind == SC_TB_INFO && tb->show_info_panel)
                    || (kind == SC_TB_SETTINGS && tb->show_settings_panel)
                    || (kind == SC_TB_DEVICES && tb->show_devices_panel)
+                   || (kind == SC_TB_API && tb->show_api_panel)
                    || (kind == SC_TB_ADD && tb->editor.open)
                    || (kind == -1 && tb->macro_play.phase != SC_MACRO_PLAY_IDLE
                        && tb->macro_play.button_index == custom_index);
@@ -2917,7 +2963,8 @@ sc_toolbar_render(struct sc_toolbar *tb) {
                     || kind == SC_TB_MENU
                     || kind == SC_TB_SETTINGS
                     || kind == SC_TB_DEVICES
-                    || kind == SC_TB_AI)) {
+                    || kind == SC_TB_AI
+                    || kind == SC_TB_API)) {
             float y = btn.y + btn.h + 3;
             SDL_SetRenderDrawColor(tb->renderer, 220, 224, 230, 255);
             SDL_RenderLine(tb->renderer, 10, y, SC_TOOLBAR_WIDTH - 10, y);
@@ -2928,6 +2975,7 @@ sc_toolbar_render(struct sc_toolbar *tb) {
 
     render_opacity_popup(tb);
     render_info_popup(tb);
+    render_api_popup(tb);
     render_settings_popup(tb);
     render_devices_popup(tb);
     render_toast(tb);
@@ -3015,6 +3063,10 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         return true;
     }
 
+    if (sc_api_imgui_handle_event(tb, event)) {
+        return true;
+    }
+
     if (sc_cb_editor_handle_event(tb, event)) {
         return true;
     }
@@ -3024,6 +3076,8 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         tb->opacity_window ? SDL_GetWindowID(tb->opacity_window) : 0;
     SDL_WindowID info_id =
         tb->info_window ? SDL_GetWindowID(tb->info_window) : 0;
+    SDL_WindowID api_id =
+        tb->api_window ? SDL_GetWindowID(tb->api_window) : 0;
     SDL_WindowID settings_id =
         tb->settings_window ? SDL_GetWindowID(tb->settings_window) : 0;
     SDL_WindowID toast_id =
@@ -3062,6 +3116,11 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
         }
         if (wid == info_id) {
             close_info_popup(tb);
+            sc_toolbar_render(tb);
+            return true;
+        }
+        if (wid == api_id) {
+            close_api_popup(tb);
             sc_toolbar_render(tb);
             return true;
         }
@@ -3110,7 +3169,7 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 return true;
             }
             if (wid != tb_id) {
-                return wid == opacity_id || wid == info_id
+                return wid == opacity_id || wid == info_id || wid == api_id
                     || wid == settings_id || wid == toast_id
                     || wid == devices_id;
             }
@@ -3185,7 +3244,7 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 render_opacity_popup(tb);
                 return true;
             }
-            if (wid == info_id) {
+            if (wid == info_id || wid == api_id) {
                 return true;
             }
             if (wid == devices_id) {
@@ -3229,8 +3288,9 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event) {
                 tb->opacity_dragging = false;
                 return wid == opacity_id || wid == tb_id;
             }
-            if (wid == opacity_id || wid == info_id || wid == settings_id
-                    || wid == toast_id || wid == devices_id) {
+            if (wid == opacity_id || wid == info_id || wid == api_id
+                    || wid == settings_id || wid == toast_id
+                    || wid == devices_id) {
                 return true;
             }
             if (wid != tb_id) {

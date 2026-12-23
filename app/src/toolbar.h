@@ -13,7 +13,7 @@
 #include "util/process.h"
 
 #define SC_TOOLBAR_WIDTH 40
-#define SC_TOOLBAR_BTN_COUNT 21
+#define SC_TOOLBAR_BTN_COUNT 22
 #define SC_PHONE_ICON_COUNT 7
 #define SC_TITLE_MAX 128
 #define SC_TOAST_PATH_MAX 512
@@ -74,6 +74,7 @@ struct sc_toolbar {
     bool show_info_panel;
     bool show_settings_panel;
     bool show_devices_panel;
+    bool show_api_panel;
     bool opacity_dragging;
 
     // Screenshot toast: auto-hides in 2s unless pinned by clicking the toast
@@ -117,10 +118,13 @@ struct sc_toolbar {
     SDL_Window *settings_window; // alias of ImGui host window (non-owning)
     SDL_Renderer *settings_renderer; // alias of ImGui host renderer
     void *settings_imgui; // opaque sc_settings_imgui*
+    void *api_imgui; // opaque sc_api_imgui*
     SDL_Window *toast_window;
     SDL_Renderer *toast_renderer;
     SDL_Window *devices_window;
     SDL_Renderer *devices_renderer;
+    SDL_Window *api_window; // alias of API ImGui host window (non-owning)
+    SDL_Renderer *api_renderer; // alias of API ImGui host renderer
 
     // Connected adb devices (for devices popup)
     struct {

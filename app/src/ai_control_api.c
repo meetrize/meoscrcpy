@@ -1,6 +1,7 @@
 #include "ai_control_api.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,10 +9,12 @@
 
 #include <SDL3/SDL.h>
 
+#include "adb/adb.h"
 #include "android/input.h"
 #include "android/keycodes.h"
 #include "control_msg.h"
 #include "util/log.h"
+#include "util/process.h"
 #include "util/tick.h"
 
 #define SC_AI_HTTP_BUF_SIZE (64 * 1024)
@@ -922,6 +925,305 @@ handle_location(struct sc_ai_control_api *api, sc_socket client,
     send_write_ok(client, next_write_seq(api));
 }
 
+static char *
+adb_shell_capture(const char *serial, const char *command, size_t max_size) {
+    assert(serial);
+    assert(command);
+    assert(max_size > 1);
+
+    const char *const argv[] = {
+        sc_adb_get_executable(), "-s", serial, "shell", command, NULL,
+    };
+
+    sc_pid pid;
+    sc_pipe pout;
+    enum sc_process_result r =
+        sc_process_execute_p(argv, &pid, SC_PROCESS_NO_STDERR, NULL, &pout,
+                             NULL);
+    if (r != SC_PROCESS_SUCCESS) {
+        return NULL;
+    }
+
+    char *buf = malloc(max_size);
+    if (!buf) {
+        sc_pipe_close(pout);
+        sc_process_close(pid);
+        return NULL;
+    }
+    ssize_t n = sc_pipe_read_all(pout, buf, max_size - 1);
+    sc_pipe_close(pout);
+    sc_process_close(pid);
+    if (n < 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
+static bool
+adb_shell_run(const char *serial, const char *command) {
+    const char *const argv[] = {
+        sc_adb_get_executable(), "-s", serial, "shell", command, NULL,
+    };
+    sc_pid pid = sc_adb_execute(argv, SC_ADB_SILENT);
+    if (pid == SC_PROCESS_NONE) {
+        return false;
+    }
+    sc_exit_code code = sc_process_wait(pid, true);
+    return code == 0;
+}
+
+static bool
+shell_quote_single(const char *in, char *out, size_t out_size) {
+    if (!in || out_size < 3) {
+        return false;
+    }
+    size_t j = 0;
+    out[j++] = '\'';
+    for (size_t i = 0; in[i]; ++i) {
+        if (in[i] == '\'') {
+            // end quote, insert '"'"', reopen quote
+            if (j + 5 >= out_size) {
+                return false;
+            }
+            out[j++] = '\'';
+            out[j++] = '"';
+            out[j++] = '\'';
+            out[j++] = '"';
+            out[j++] = '\'';
+        } else {
+            if (j + 2 >= out_size) {
+                return false;
+            }
+            out[j++] = in[i];
+        }
+    }
+    if (j + 1 >= out_size) {
+        return false;
+    }
+    out[j++] = '\'';
+    out[j] = '\0';
+    return true;
+}
+
+static bool
+normalize_phone(const char *in, char *out, size_t out_size) {
+    if (!in || out_size < 2) {
+        return false;
+    }
+    size_t j = 0;
+    for (size_t i = 0; in[i]; ++i) {
+        unsigned char c = (unsigned char) in[i];
+        if (c == ' ' || c == '-' || c == '(' || c == ')') {
+            continue;
+        }
+        if (!(isdigit(c) || (c == '+' && j == 0))) {
+            return false;
+        }
+        if (j + 1 >= out_size) {
+            return false;
+        }
+        out[j++] = (char) c;
+    }
+    out[j] = '\0';
+    return j >= 5;
+}
+
+static bool
+find_node_center_by_text(const char *xml, const char *needle, int *cx,
+                         int *cy) {
+    if (!xml || !needle || !cx || !cy) {
+        return false;
+    }
+    const char *p = xml;
+    size_t nlen = strlen(needle);
+    while ((p = strstr(p, needle))) {
+        const char *node = p;
+        while (node > xml && strncmp(node, "<node ", 6) != 0) {
+            --node;
+        }
+        if (strncmp(node, "<node ", 6) != 0) {
+            p += nlen;
+            continue;
+        }
+        const char *gt = strchr(node, '>');
+        if (!gt || p > gt) {
+            p += nlen;
+            continue;
+        }
+        const char *b = strstr(node, "bounds=\"");
+        if (!b || b > gt) {
+            p += nlen;
+            continue;
+        }
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (sscanf(b, "bounds=\"[%d,%d][%d,%d]\"", &x1, &y1, &x2, &y2) == 4) {
+            *cx = (x1 + x2) / 2;
+            *cy = (y1 + y2) / 2;
+            return true;
+        }
+        p += nlen;
+    }
+    return false;
+}
+
+static bool
+send_sms_via_adb(const char *serial, const char *to, const char *body,
+                 char *err, size_t err_size) {
+    if (!serial || !serial[0]) {
+        snprintf(err, err_size, "no device serial on this window");
+        return false;
+    }
+    char phone[64];
+    if (!normalize_phone(to, phone, sizeof(phone))) {
+        snprintf(err, err_size, "invalid phone number");
+        return false;
+    }
+    if (!body || !body[0]) {
+        snprintf(err, err_size, "body required");
+        return false;
+    }
+    if (strlen(body) > 600) {
+        snprintf(err, err_size, "body too long");
+        return false;
+    }
+
+    char body_q[1400];
+    if (!shell_quote_single(body, body_q, sizeof(body_q))) {
+        snprintf(err, err_size, "could not escape body");
+        return false;
+    }
+
+    char start_cmd[1800];
+    int n = snprintf(start_cmd, sizeof(start_cmd),
+                     "am start -W -a android.intent.action.SENDTO "
+                     "-d smsto:%s --es sms_body %s -p com.android.mms",
+                     phone, body_q);
+    if (n < 0 || (size_t) n >= sizeof(start_cmd)) {
+        snprintf(err, err_size, "compose command too long");
+        return false;
+    }
+    if (!adb_shell_run(serial, start_cmd)) {
+        // am start -W may return non-zero even when UI opened; continue.
+        LOGW("SMS compose start returned non-zero; continuing");
+    }
+
+    SDL_Delay(1200);
+    adb_shell_run(serial, "uiautomator dump /sdcard/scrcpy_sms.xml");
+    char *xml = adb_shell_capture(serial, "cat /sdcard/scrcpy_sms.xml",
+                                  512 * 1024);
+    if (!xml) {
+        snprintf(err, err_size, "could not dump SMS UI");
+        return false;
+    }
+
+    int cx = 0, cy = 0;
+    // Prefer the send action label used by ColorOS / Oplus Messaging.
+    bool found = find_node_center_by_text(xml, "发送信息", &cx, &cy)
+              || find_node_center_by_text(xml, "发送", &cx, &cy)
+              || find_node_center_by_text(xml, "Send", &cx, &cy);
+    free(xml);
+    if (!found) {
+        snprintf(err, err_size, "send button not found in SMS UI");
+        return false;
+    }
+
+    char tap_cmd[64];
+    snprintf(tap_cmd, sizeof(tap_cmd), "input tap %d %d", cx, cy);
+    if (!adb_shell_run(serial, tap_cmd)) {
+        snprintf(err, err_size, "could not tap send");
+        return false;
+    }
+
+    SDL_Delay(1500);
+    adb_shell_run(serial, "uiautomator dump /sdcard/scrcpy_sms.xml");
+    xml = adb_shell_capture(serial, "cat /sdcard/scrcpy_sms.xml", 512 * 1024);
+    bool delivered = false;
+    if (xml) {
+        delivered = strstr(xml, "已送达") != NULL
+                 || strstr(xml, "已发送") != NULL
+                 || strstr(xml, "Delivered") != NULL
+                 || strstr(xml, "Sent") != NULL;
+        // Message body still visible in conversation is a weak success signal.
+        if (!delivered && body[0] && strstr(xml, body)) {
+            delivered = true;
+        }
+        free(xml);
+    }
+    if (!delivered) {
+        snprintf(err, err_size, "send tapped but delivery not confirmed");
+        return false;
+    }
+    return true;
+}
+
+static void
+handle_sms_send(struct sc_ai_control_api *api, sc_socket client,
+                const char *body) {
+    char to[64];
+    char text[700];
+    if (!json_get_string(body, "to", to, sizeof(to))
+            && !json_get_string(body, "phone", to, sizeof(to))
+            && !json_get_string(body, "number", to, sizeof(to))) {
+        send_error(client, 400, "BAD_REQUEST", "to required");
+        return;
+    }
+    if (!json_get_string(body, "body", text, sizeof(text))
+            && !json_get_string(body, "text", text, sizeof(text))
+            && !json_get_string(body, "message", text, sizeof(text))) {
+        send_error(client, 400, "BAD_REQUEST", "body required");
+        return;
+    }
+
+    char err[160] = {0};
+    if (!send_sms_via_adb(api->serial, to, text, err, sizeof(err))) {
+        send_error(client, 503, "SMS_FAILED", err[0] ? err : "sms send failed");
+        return;
+    }
+
+    char to_esc[128];
+    char serial_esc[128];
+    json_escape(to, to_esc, sizeof(to_esc));
+    json_escape(api->serial ? api->serial : "", serial_esc, sizeof(serial_esc));
+    char json[384];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"serial\":\"%s\",\"to\":\"%s\",\"delivered\":true,"
+             "\"seq\":%" PRIu64 ",\"ts\":%" PRItick "}",
+             serial_esc, to_esc, next_write_seq(api),
+             (sc_tick) SC_TICK_TO_MS(sc_tick_now()));
+    http_send_json(client, 200, "OK", json);
+}
+
+static void
+handle_help(struct sc_ai_control_api *api, sc_socket client) {
+    char serial_esc[128];
+    json_escape(api->serial ? api->serial : "", serial_esc, sizeof(serial_esc));
+    char json[2048];
+    snprintf(json, sizeof(json),
+             "{"
+             "\"ok\":true,"
+             "\"base_url\":\"http://127.0.0.1:%u\","
+             "\"serial\":\"%s\","
+             "\"auth\":%s,"
+             "\"endpoints\":["
+             "{\"method\":\"GET\",\"path\":\"/v1/status\","
+             "\"params\":{},"
+             "\"returns\":{\"ok\":true,\"serial\":\"...\",\"control\":true}},"
+             "{\"method\":\"GET\",\"path\":\"/v1/help\","
+             "\"params\":{},"
+             "\"returns\":{\"ok\":true,\"endpoints\":[]}},"
+             "{\"method\":\"POST\",\"path\":\"/v1/sms/send\","
+             "\"params\":{\"to\":\"15312083732\",\"body\":\"测试\"},"
+             "\"returns\":{\"ok\":true,\"serial\":\"...\",\"to\":\"...\","
+             "\"delivered\":true}}"
+             "]"
+             "}",
+             (unsigned) api->bind_port, serial_esc,
+             (api->token && api->token[0]) ? "\"Bearer <token>\"" : "null");
+    http_send_json(client, 200, "OK", json);
+}
+
 static void
 handle_client(struct sc_ai_control_api *api, sc_socket client) {
     char *buf = malloc(SC_AI_HTTP_BUF_SIZE);
@@ -1036,6 +1338,10 @@ handle_client(struct sc_ai_control_api *api, sc_socket client) {
         handle_app_start(api, client, body ? body : "");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/location")) {
         handle_location(api, client, body ? body : "");
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/sms/send")) {
+        handle_sms_send(api, client, body ? body : "");
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/help")) {
+        handle_help(api, client);
     } else if (!strcmp(method, "OPTIONS")) {
         http_send_response(client, 204, "No Content", "text/plain", NULL, 0,
                            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"

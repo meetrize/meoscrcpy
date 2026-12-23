@@ -270,6 +270,7 @@ imgui_src = [
     'src/ui/sc_imgui_host.cpp',
     'src/ui/settings_imgui.cpp',
     'src/ui/custom_button_imgui.cpp',
+    'src/ui/api_imgui.cpp',
 ]
 
 scrcpy_objc_args = []
